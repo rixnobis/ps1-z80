@@ -84,6 +84,9 @@ void allowTranslations(uint32_t blocks);
 uint8_t liveFlags(const z80::State& st);
 // Makes every block return to the dispatcher.
 extern bool g_noChain;
+// Jumping to one of these stands for calling the function it points to: the bus's
+// in(state, port, cycles) and out(state, port, value, cycles).
+extern uint32_t g_busCall[2];
 #endif
 // Marks a 256-byte page as one whose stores must go through the bus.
 void setSlowPage(z80::State& st, uint32_t page, bool slow);

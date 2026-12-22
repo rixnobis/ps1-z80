@@ -38,8 +38,27 @@ struct TestBus {
         if (a == 0) mem[0x10000] = v;
         return false;
     }
+#ifdef Z80JIT_HOST
+    // Results that depend on everything, and requests to stop now and then.
+    static inline uint32_t s_log[2];
+    static inline const z80::State* s_first;
+    static inline bool s_fuzz;
+    static uint32_t in(z80::State& st, uint32_t port, uint32_t cyc) {
+        if (!s_fuzz) return (port & 1) ? 0xff : 0xbf;
+        uint32_t& h = s_log[&st == s_first];
+        h = (h ^ port ^ (cyc << 8)) * 16777619u;
+        return (h >> 13) & 0xff;
+    }
+    static bool out(z80::State& st, uint32_t port, uint32_t v, uint32_t cyc) {
+        if (s_fuzz) {
+            uint32_t& h = s_log[&st == s_first];
+            h = (h ^ port ^ (v << 16) ^ (cyc << 8)) * 16777619u;
+            return (h >> 13 & 7) == 0;
+        }
+#else
     static inline uint32_t in(z80::State&, uint32_t port, uint32_t) { return (port & 1) ? 0xff : 0xbf; }
     static bool out(z80::State&, uint32_t port, uint32_t v, uint32_t) {
+#endif
         if ((port & 0xff) == 1) print(v);
         return false;
     }

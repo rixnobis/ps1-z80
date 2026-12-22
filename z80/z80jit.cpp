@@ -56,6 +56,7 @@ extern "C" void flushCache();
 
 #ifdef Z80JIT_HOST
 bool z80jit::g_noChain;
+uint32_t z80jit::g_busCall[2];
 #endif
 
 using namespace z80;
@@ -83,7 +84,7 @@ constexpr int rA = S0;
 constexpr int rSP = FP;
 constexpr int rR = RA;    // R, only counted once the guest uses it
 
-enum ExitReason : uint32_t { EXIT_CHAIN, EXIT_BUDGET, EXIT_SLOW, EXIT_REPEAT };
+enum ExitReason : uint32_t { EXIT_CHAIN, EXIT_BUDGET, EXIT_SLOW, EXIT_REPEAT, EXIT_REQUEST };
 
 constexpr uint32_t c_threshold = 2;
 constexpr uint32_t c_thresholdCovered = 16;
@@ -111,6 +112,9 @@ uint32_t s_enter;
 uint32_t* s_exitCommon;
 uint32_t* s_chain;      // V0 = guest pc: through the table
 uint32_t* s_miss;       // what empty table entries point to
+uint32_t* s_in;         // T0 = port, T2 = budget left. Returns V0
+uint32_t* s_out;        // and T1 = value
+bool s_request;         // from repeat()
 
 struct Block {
     uint16_t start;
@@ -186,6 +190,7 @@ enum Kind : uint8_t {
     K_DI,
     K_ROT, K_BIT, K_RES, K_SET,  // a = operation or bit, b = operand
     K_LDI, K_LDD,
+    K_IN, K_OUT,  // a = operand, 6 for none, b = 1 for port BC
     K_REPEAT,   // LDIR and the like, done in one go by the dispatcher
     K_JP, K_JPCC, K_JR, K_JRCC, K_DJNZ, K_CALL, K_CALLCC, K_RET, K_RETCC, K_RST, K_JPHL,
 };
@@ -381,6 +386,10 @@ Insn decode(const uint8_t* mem, uint32_t pc) {
                         in.kind = K_EXSP;
                         in.a = hlx;
                         usesX = true;
+                    } else if (op == 0xd3 || op == 0xdb) {
+                        in.kind = op == 0xd3 ? K_OUT : K_IN;
+                        in.a = O_A;
+                        imm8();
                     } else if (op == 0xeb) {
                         in.kind = K_EXDEHL;
                     } else if (op == 0xf3) {
@@ -432,7 +441,12 @@ Insn decode(const uint8_t* mem, uint32_t pc) {
                         } else if (op == 0xa0 || op == 0xa8) {
                             in.kind = op == 0xa0 ? K_LDI : K_LDD;
                             in.t = 16;
-                        } else if (op == 0xb0 || op == 0xb8 || op == 0xb1 || op == 0xb9) {
+                        } else if ((op & 0xc6) == 0x40) {
+                            in.kind = (op & 1) ? K_OUT : K_IN;
+                            in.a = (op >> 3) & 7;
+                            in.b = 1;
+                            in.t = 12;
+                        } else if (op == 0xb0 || op == 0xb8 || op == 0xb1 || op == 0xb9 || op == 0xb3 || op == 0xbb) {
                             in.kind = K_REPEAT;
                         }
                     } else if (!(op & 8)) {
@@ -490,6 +504,9 @@ void flagsOf(const Insn& in, uint8_t& reads, uint8_t& writes) {
         case K_NONE:
         case K_REPEAT:
             reads = 0xff;
+            break;
+        case K_IN:
+            if (in.b) writes = 0xff & ~CF;
             break;
         case K_ADD16:
             writes = c_hnxy | CF;
@@ -762,7 +779,7 @@ struct Regs {
     Flags f;
 };
 
-enum StubKind : uint8_t { X_SIDE, X_DYNAMIC, X_RETCC, X_STORE8, X_STORE16, X_STORE8C, X_STORE16C, X_SLOW };
+enum StubKind : uint8_t { X_SIDE, X_DYNAMIC, X_RETCC, X_STORE8, X_STORE16, X_STORE8C, X_STORE16C, X_SLOW, X_REQUEST };
 
 struct Stub {
     uint32_t branchAt;
@@ -1244,6 +1261,11 @@ struct Translator {
                     canonical(s.regs, s.live);
                     refund(s.cyc, s.r);
                     leave(s.pc, EXIT_SLOW);
+                    break;
+                case X_REQUEST:
+                    canonical(s.regs, s.live);
+                    refund(s.cyc, s.r);
+                    leave(s.pc, EXIT_REQUEST);
                     break;
             }
         }
@@ -1924,6 +1946,38 @@ struct Translator {
             case K_LDSP:
                 e.move(rSP, get16(in.a));
                 break;
+            case K_IN:
+            case K_OUT: {
+                const bool out = in.kind == K_OUT;
+                const int v = !out || in.a == O_M ? ZERO : get8(in.a);
+                const int bc = in.b ? getP(P_BC) : 0;
+                e.sw(rR, ST(savedIo) + 48, rST);
+                if (in.b) {
+                    e.move(T0, bc);
+                } else {
+                    e.sll(T0, rA, 8);
+                    e.ori(T0, T0, in.imm);
+                }
+                if (out) e.move(T1, v);
+                e.addiu(T2, rCYC, cycAfter[cur]);
+                e.branch(Enc::jal((uint32_t)(out ? s_out : s_in)), 0);
+                e.here();
+                e.lw(rR, ST(savedIo) + 48, rST);
+                if (out) {
+                    Stub& s = addStub(e.bne(V0, ZERO), X_REQUEST);
+                    s.pc = in.next;
+                    s.cyc = cycAfter[cur];
+                    s.r = rAfter[cur];
+                    s.live = l;
+                    break;
+                }
+                int d = rNR;
+                if (in.a != O_M) d = set8(in.a);
+                else clobber(rNR);
+                e.move(d, V0);
+                if (in.b) setLogic(d, N_LOGIC);
+                break;
+            }
             case K_DI:
                 e.sb(ZERO, ST(iff1), rST);
                 e.sb(ZERO, ST(iff2), rST);
@@ -2135,6 +2189,39 @@ Translator s_tr;
 
 // --------------------------------------------------------------------------
 
+uint32_t busIn(State* st, uint32_t port, uint32_t cycles) { return JBus::in(*st, port, cycles) & 0xff; }
+uint32_t busOut(State* st, uint32_t port, uint32_t value, uint32_t cycles) {
+    return JBus::out(*st, port, value, cycles);
+}
+
+// What C code may overwrite is saved around the call.
+uint32_t* emitBusCall(Emitter& e, bool out) {
+    static const uint8_t saved[] = {V1, A0, A2, A3, T3, T4, T5, T6, T7, T8, T9, RA};
+    uint32_t* const at = &s_arena[e.here()];
+    e.lw(AT, ST(limit), rST);
+    for (int i = 0; i < 12; i++) e.sw(saved[i], ST(savedIo) + i * 4, rST);
+    e.addiu(SP, SP, -24);
+    e.sw(rST, 16, SP);
+    e.subu(T2, AT, T2);
+    e.move(A0, rST);
+    e.move(A1, T0);
+    e.move(A2, out ? T1 : T2);
+    e.move(A3, T2);
+#ifdef Z80JIT_HOST
+    z80jit::g_busCall[out] = out ? (uint32_t)busOut : (uint32_t)busIn;
+    const uint32_t to = (uint32_t)&z80jit::g_busCall[out];
+#else
+    const uint32_t to = out ? (uint32_t)busOut : (uint32_t)busIn;
+#endif
+    e.branch(Enc::jal(to), 0);
+    e.here();
+    e.lw(rST, 16, SP);
+    e.addiu(SP, SP, 24);
+    for (int i = 0; i < 12; i++) e.lw(saved[i], ST(savedIo) + i * 4, rST);
+    e.jr(RA);
+    return at;
+}
+
 void emitTrampolines() {
     Emitter e;
     e.code = s_arena;
@@ -2181,6 +2268,9 @@ void emitTrampolines() {
     s_miss = &s_arena[e.here()];
     e.li(T0, EXIT_CHAIN);
     e.j(s_exitCommon);
+
+    s_in = emitBusCall(e, false);
+    s_out = emitBusCall(e, true);
 
     s_chain = &s_arena[e.here()];
     s_tr.e = e;
@@ -2442,7 +2532,27 @@ bool repeat(State& st, uint32_t limit) {
     const uint32_t a = st.af >> 8;
     uint32_t f = st.af & 0xff;
     bool slow = false, done = false;
-    if (!(op & 1)) {
+    if (op & 2) {
+        // OTIR and OTDR.
+        uint32_t v = 0;
+        while ((int32_t)(limit - cyc) > 0) {
+            bc = (bc & 0xff) | ((bc - 0x100) & 0xff00);
+            v = mem[hl];
+            s_request = JBus::out(st, bc, v, cyc + 16);
+            hl = (hl + step) & 0xffff;
+            rounds++;
+            cyc += 21;
+            if (!(bc >> 8)) {
+                cyc -= 5;
+                done = true;
+            }
+            if (done || s_request) break;
+        }
+        if (rounds) {
+            const uint32_t b = bc >> 8, k = v + (hl & 0xff);
+            f = g_sz[b] | ((v >> 6) & NF) | (k > 0xff ? (HF | CF) : 0) | (g_szp[(k & 7) ^ b] & PF);
+        }
+    } else if (!(op & 1)) {
         uint32_t v = 0;
         while ((int32_t)(limit - cyc) > 0) {
             // As many bytes as share a page, a budget and the count.
@@ -2624,6 +2734,7 @@ Stop z80jit::run(State& st, uint32_t budget) {
         }
         st.eiShadow = 0;
         st.budget = (int32_t)(limit - st.cycles);
+        st.limit = limit;
 #ifdef Z80JIT_HOST
         hostEnter(s_enter, (uint32_t)b, (uint32_t)&st);
 #else
@@ -2634,6 +2745,8 @@ Stop z80jit::run(State& st, uint32_t budget) {
             case EXIT_CHAIN:
                 s_stats.exitsChain++;
                 break;
+            case EXIT_REQUEST:
+                return Stop::Request;
             case EXIT_BUDGET: {
                 // The rest of the budget is shorter than the block.
                 s_stats.exitsBudget++;
@@ -2645,7 +2758,11 @@ Stop z80jit::run(State& st, uint32_t budget) {
             }
             case EXIT_REPEAT:
                 s_stats.exitsRepeat++;
-                if (repeat(st, limit)) break;
+                if (repeat(st, limit)) {
+                    if (!s_request) break;
+                    s_request = false;
+                    return Stop::Request;
+                }
                 [[fallthrough]];
             case EXIT_SLOW: {
                 s_stats.exitsSlow++;

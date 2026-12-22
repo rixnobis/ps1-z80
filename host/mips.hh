@@ -38,6 +38,10 @@ struct Mips {
     uint32_t r[32] = {};
     uint64_t count = 0;
     uint64_t loads = 0, stores = 0;
+    // Addresses that stand for C functions, called with the four argument
+    // registers. Whatever a C function may overwrite is then garbage.
+    const uint32_t* calls = nullptr;
+    int numCalls = 0;
 
     [[noreturn]] void die(uint32_t pc, const char* why) {
         fprintf(stderr, "MIPS: %s at %08x (%08x)\n", why, pc, *(uint32_t*)pc);
@@ -49,11 +53,26 @@ struct Mips {
         r[4] = a0;
         r[5] = a1;
         r[31] = c_return;
+        alignas(8) static uint8_t stack[256];
+        const uint32_t sp = r[29] = (uint32_t)(stack + 128);
         uint32_t pc = entry, npc = pc + 4;
         int pending = 0;  // load in flight
         uint32_t pendingValue = 0;
         bool slot = false;
         while (pc != c_return) {
+            if (pc >= (uint32_t)calls && pc < (uint32_t)(calls + numCalls)) {
+                if (pending) die(r[31] - 8, "load before a call");
+                typedef uint32_t (*Function)(uint32_t, uint32_t, uint32_t, uint32_t);
+                const uint32_t v = ((Function)*(const uint32_t*)pc)(r[4], r[5], r[6], r[7]);
+                for (int i = 1; i < 16; i++) r[i] = 0xdeadbe00 + i;
+                r[24] = r[25] = 0xdeadbeef;
+                for (uint32_t i = 0; i < 4; i++) ((uint32_t*)r[29])[i] = 0xdeadbeef;
+                r[2] = v;
+                pc = r[31];
+                npc = pc + 4;
+                slot = false;
+                continue;
+            }
             const uint32_t w = *(uint32_t*)pc;
             const uint32_t op = w >> 26, rs = (w >> 21) & 31, rt = (w >> 16) & 31, rd = (w >> 11) & 31;
             const uint32_t sa = (w >> 6) & 31, fn = w & 63;
@@ -63,7 +82,7 @@ struct Mips {
             uint32_t value = 0, loadValue = 0;
             bool isBranch = false;
             const bool readsRt = op == 0 || op == 4 || op == 5 || op >= 40;
-            if (pending && (rs == (uint32_t)pending || (readsRt && rt == (uint32_t)pending)) && op != 2 && op != 15 &&
+            if (pending && (rs == (uint32_t)pending || (readsRt && rt == (uint32_t)pending)) && op != 2 && op != 3 && op != 15 &&
                 !(op == 0 && fn < 4 && rt != (uint32_t)pending)) {
                 die(pc, "load delay");
             }
@@ -97,6 +116,12 @@ struct Mips {
                     else die(pc, "unknown regimm");
                     break;
                 case 2: isBranch = true; next = (pc & 0xf0000000) | ((w & 0x3ffffff) << 2); break;
+                case 3:
+                    isBranch = true;
+                    next = (pc & 0xf0000000) | ((w & 0x3ffffff) << 2);
+                    dst = 31;
+                    value = pc + 8;
+                    break;
                 case 4: branch(s == t); break;
                 case 5: branch(s != t); break;
                 case 9: dst = rt; value = s + imm; break;
@@ -125,5 +150,6 @@ struct Mips {
             count++;
         }
         if (pending) r[pending] = pendingValue;
+        if (r[29] != sp) die(entry, "stack pointer");
     }
 };

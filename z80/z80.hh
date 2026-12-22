@@ -57,6 +57,8 @@ struct State {
     uint32_t dirty;  // address + 1 of a store that hit translated code
     uint32_t dirtyLen;
     uint32_t saved[12];
+    uint32_t limit;  // cycles at which the budget is over
+    uint32_t savedIo[13];
     uint8_t map8[256];
     uint8_t map16[256];
     uint8_t szp[256];
@@ -74,7 +76,9 @@ extern uint8_t g_codeBits[8192];  // one bit per guest byte covered by translate
 void initTables();
 
 // The bus. read() is only used for data; opcode and operand fetches go straight
-// to mem. write() and out() return true to end the run after the instruction.
+// to mem. write() and out() return true to end the run after the instruction. The
+// cycles they get count the whole instruction, except for what repeating it adds.
+// The registers in the state may be out of date, and are not theirs to change.
 struct FlatBus {
     static inline uint32_t read(const uint8_t* mem, uint32_t a) { return mem[a]; }
     static inline bool write(uint8_t* mem, uint32_t a, uint32_t v) {

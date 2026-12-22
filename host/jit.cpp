@@ -40,6 +40,8 @@ extern "C" void flushCache() {}
 static void checkExit(uint32_t start);
 void hostEnter(uint32_t entry, uint32_t a0, uint32_t a1) {
     const uint32_t start = ((const z80::State*)a1)->pc;
+    s_mips.calls = z80jit::g_busCall;
+    s_mips.numCalls = 2;
     s_mips.run(entry, a0, a1);
     if (z80jit::g_noChain) checkExit(start);
 }
@@ -79,6 +81,10 @@ static bool compare(const char* what) {
     CMP(cycles) CMP(pc) CMP(sp) CMP(bc) CMP(de) CMP(hl) CMP(ix) CMP(iy) CMP(af2) CMP(bc2) CMP(de2) CMP(hl2)
     CMP(iff1) CMP(iff2) CMP(im) CMP(i) CMP(halted) CMP(eiShadow)
     if (s_i.usesR) CMP(r)
+    if (TestBus::s_log[0] != TestBus::s_log[1]) {
+        printf("%s: the port accesses differ\n", what);
+        ok = false;
+    }
     if ((s_i.af ^ s_j.af) & (0xff00 | z80jit::liveFlags(s_i))) {
         printf("%s: af is %04x, should be %04x, live %02x\n", what, s_j.af, s_i.af, z80jit::liveFlags(s_i));
         ok = false;
@@ -152,7 +158,7 @@ static bool fuzz(uint32_t seed, bool verbose) {
             b(0xcb);
             b(rnd());
         } else if (k < 65) {
-            static const uint8_t ops[] = {0x42,0x52,0x62,0x72,0x4a,0x5a,0x6a,0x7a,0x43,0x53,0x63,0x4b,0x5b,0x6b,0x44,0x67,0x6f,0xa0,0xa8,0xa1,0xa9,0xb0,0xb8,0xb1,0xb9,0x57,0x47,0xa2,0xa3,0x4f,0x5f,0x40,0x41};
+            static const uint8_t ops[] = {0x42,0x52,0x62,0x72,0x4a,0x5a,0x6a,0x7a,0x43,0x53,0x63,0x4b,0x5b,0x6b,0x44,0x67,0x6f,0xa0,0xa8,0xa1,0xa9,0xb0,0xb8,0xb1,0xb9,0x57,0x47,0xa2,0xa3,0x4f,0x5f,0x40,0x41,0xb3,0xbb,0x48,0x50,0x58,0x60,0x68,0x70,0x78,0x49,0x51,0x59,0x61,0x69,0x71,0x79};
             uint32_t op = ops[rnd() % sizeof(ops)];
             if ((op == 0x4f || op == 0x5f) && (seed & 7)) op = 0x44;
             b(0xed);
@@ -204,6 +210,9 @@ static bool fuzz(uint32_t seed, bool verbose) {
     s_j = s_i;
     s_i.mem = s_memI;
     s_j.mem = s_memJ;
+    TestBus::s_fuzz = true;
+    TestBus::s_first = &s_i;
+    TestBus::s_log[0] = TestBus::s_log[1] = seed;
     initJit();
     const uint32_t steps = 60;
     for (uint32_t s = 0; s < steps; s++) {
