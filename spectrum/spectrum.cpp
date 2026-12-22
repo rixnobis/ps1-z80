@@ -40,6 +40,10 @@ uint32_t g_frame;
 static Core s_core;
 static uint32_t s_frameStart;
 
+z80::Stop interpCore(z80::State& st, uint32_t budget) {
+    return z80::run<false, false, Bus>(st, budget);
+}
+
 uint32_t Bus::in(z80::State&, uint32_t port, uint32_t) {
     if (!(port & 1)) {
         uint32_t v = 0x1f;

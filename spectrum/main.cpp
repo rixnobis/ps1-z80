@@ -54,13 +54,13 @@ namespace {
 constexpr uint32_t c_originX = 32;
 constexpr uint32_t c_originY = 24;
 
-// VRAM. Two 4bpp screen textures (one being drawn while the other is filled),
-// 256 texels = 64 VRAM columns each, and a column of 256 CLUTs.
-constexpr uint32_t c_texX[2] = {512, 576};
+// VRAM: the 4bpp screen texture, 256 texels in 64 VRAM columns, and a column of
+// 256 CLUTs.
+constexpr uint32_t c_texX = 576;
 constexpr uint32_t c_clutX = 512;
 constexpr uint32_t c_clutY = 256;
 
-static inline uint32_t tpageWord(uint32_t parity) { return 0xe1000000 | (c_texX[parity] / 64) | (1 << 10); }
+constexpr uint32_t c_tpage = 0xe1000000 | (c_texX / 64) | (1 << 10);
 static inline uint32_t clutField(uint32_t index) { return ((c_clutY + index) << 6) | (c_clutX >> 4); }
 
 // A DMA chain node: up to 12 payload words, like the C64 renderer's.
@@ -98,8 +98,16 @@ static inline uint16_t bgr15(uint32_t r, uint32_t g, uint32_t b) {
     return v ? v : 0x8000;
 }
 
-// The screen texture, built on the CPU then uploaded.
-static uint16_t s_tex[64 * 192];
+// The texture goes to VRAM at the head of the chain, four lines to a node. The
+// chain still being drawn has the GPU DMA to itself, so there is no uploading
+// from frame() directly.
+struct UploadNode {
+    uintptr_t head;
+    uint32_t words[3 + 128];
+    size_t getActualFragmentSize() const { return 3 + 128; }
+};
+static UploadNode s_uploads[2][48];
+static uint32_t s_expand[256];
 
 static void command(uint32_t word) {
     uint32_t* p = reserve(1);
@@ -163,19 +171,14 @@ static void drawBorder() {
 }
 
 static void buildTexture() {
-    for (uint32_t ty = 0; ty < 192; ty++) {
-        const uint32_t addr = zx::pixelAddress(ty);
-        uint16_t* out = s_tex + ty * 64;
-        for (uint32_t bc = 0; bc < 32; bc++) {
-            const uint32_t b = zx::g_mem[addr + bc];
-            // Eight pixels, leftmost in bit 7, into two 4bpp words.
-            uint32_t w0 = 0, w1 = 0;
-            for (uint32_t k = 0; k < 4; k++) {
-                if (b & (0x80 >> k)) w0 |= 1u << (k * 4);
-                if (b & (0x08 >> k)) w1 |= 1u << (k * 4);
-            }
-            out[bc * 2] = w0;
-            out[bc * 2 + 1] = w1;
+    for (uint32_t n = 0; n < 48; n++) {
+        uint32_t* out = s_uploads[s_parity][n].words;
+        *out++ = 0xa0000000;
+        *out++ = ((n * 4) << 16) | c_texX;
+        *out++ = (4 << 16) | 64;
+        for (uint32_t y = n * 4; y < n * 4 + 4; y++) {
+            const uint8_t* in = zx::g_mem + zx::pixelAddress(y);
+            for (uint32_t i = 0; i < 32; i++) *out++ = s_expand[*in++];
         }
     }
 }
@@ -240,9 +243,16 @@ void SpectrumScene::start(StartReason) {
         const uint32_t c = i & 7;
         s_colour[i] = bgr15((c & 2) ? v : 0, (c & 4) ? v : 0, (c & 1) ? v : 0);
     }
+    for (uint32_t b = 0; b < 256; b++) {
+        uint32_t w = 0;
+        for (uint32_t k = 0; k < 8; k++) {
+            if (b & (0x80 >> k)) w |= 1u << (k * 4);
+        }
+        s_expand[b] = w;
+    }
     // 256 CLUTs: 0..127 are (ink, paper, bright) with entry 0 = paper, entry
     // 1 = ink; 128..255 the same with ink and paper swapped, for flash.
-    static uint16_t cluts[256 * 16];
+    alignas(4) static uint16_t cluts[256 * 16];
     for (uint32_t a = 0; a < 128; a++) {
         const uint32_t bright = (a >> 6) & 1;
         const uint16_t ink = s_colour[(a & 7) | (bright << 3)];
@@ -258,17 +268,26 @@ void SpectrumScene::start(StartReason) {
     gpu().uploadToVRAM(cluts, clutRect);
 
     z80::initTables();
+#ifdef ZX_INTERP
+    zx::init(&s_cpu, zx::interpCore);
+#else
     zx::init(&s_cpu, z80jit::run);
     z80jit::init(s_cpu);
+#endif
     zx::loadTap(c_tap, c_tap_len);
     zxsound::start();
 
-    COUNTERS[1].mode = 0;  // hblank counter, free running
     s_lastHblank = COUNTERS[1].value;
     s_accum = 0;
     s_guestTarget = 0;
     ramsyscall_printf("Spectrum: loaded %u-byte tap, pc=%04x\n", c_tap_len, s_cpu.pc);
 }
+
+#ifdef ZX_STATS
+static struct {
+    uint32_t time, cpu, worst, sound, draw, guest, shown, lost;
+} s_stats;
+#endif
 
 void SpectrumScene::frame() {
     // Pace the guest to 50 Hz off the hblank counter (15734 Hz): one Spectrum
@@ -277,13 +296,21 @@ void SpectrumScene::frame() {
     // One Spectrum frame is 15734 / 50 hblanks. Accumulate hblanks x 50 and take
     // one guest frame per 15734, which is exact 50 Hz with no 64-bit divide.
     const uint32_t now = COUNTERS[1].value;
+#ifdef ZX_STATS
+    s_stats.time += (uint16_t)(now - s_lastHblank);
+#endif
     s_accum += (uint32_t)(uint16_t)(now - s_lastHblank) * 50;
     s_lastHblank = now;
     while (s_accum >= 15734) {
         s_accum -= 15734;
         s_guestTarget++;
     }
-    if (s_guestTarget > zx::g_frame + 2) s_guestTarget = zx::g_frame + 2;
+    if (s_guestTarget > zx::g_frame + 2) {
+#ifdef ZX_STATS
+        s_stats.lost += s_guestTarget - zx::g_frame - 2;
+#endif
+        s_guestTarget = zx::g_frame + 2;
+    }
 
     // Pad: Kempston (right, left, down, up, fire) plus keys for the menu.
     using B = psyqo::AdvancedPad::Button;
@@ -292,38 +319,65 @@ void SpectrumScene::frame() {
     for (uint32_t r = 0; r < 8; r++) zx::g_keys[r] = 0x1f;
     zx::g_joystick = (down(B::Right) ? 1 : 0) | (down(B::Left) ? 2 : 0) | (down(B::Down) ? 4 : 0) |
                      (down(B::Up) ? 8 : 0) | (down(B::Cross) ? 16 : 0);
-    // Start = SPACE (dismiss / any key), Triangle = 2 (Kempston), Square = 1
-    // (keyboard), Circle = 3 (Sinclair). Row 3 is 1..5, row 7 bit 0 is SPACE.
-    if (down(B::Start)) zx::g_keys[7] &= ~0x01;
-    if (down(B::Square)) zx::g_keys[3] &= ~0x01;
-    if (down(B::Triangle)) zx::g_keys[3] &= ~0x02;
-    if (down(B::Circle)) zx::g_keys[3] &= ~0x04;
+    // For Black Star, Start is 2: any key leaves the title, and 2 in the menu picks
+    // the Kempston joystick and starts the game. Select is CAPS SHIFT and 0, which
+    // ends a game. Row 3 is 1 to 5, row 4 is 0 to 6, row 0 bit 0 is CAPS SHIFT.
+    if (down(B::Start)) zx::g_keys[3] &= ~0x02;
+    if (down(B::Select)) zx::g_keys[0] &= ~0x01, zx::g_keys[4] &= ~0x01;
 
     uint32_t ran = 0;
     while (s_guestTarget > zx::g_frame && ran < 2) {
+#ifdef ZX_STATS
+        const uint16_t t0 = COUNTERS[1].value;
+        zx::runFrame();
+        const uint16_t t1 = COUNTERS[1].value;
+        zxsound::frame();
+        const uint32_t cpu = (uint16_t)(t1 - t0);
+        s_stats.cpu += cpu;
+        if (cpu > s_stats.worst) s_stats.worst = cpu;
+        s_stats.sound += (uint16_t)(COUNTERS[1].value - t1);
+#else
         zx::runFrame();
         zxsound::frame();
+#endif
         ran++;
     }
 
+#ifdef ZX_STATS
+    const uint16_t drawStart = COUNTERS[1].value;
+#endif
     // Draw the frame just emulated.
     s_parity ^= 1;
     s_nodes = s_buf[s_parity];
     s_count = 0;
 
     buildTexture();
-    psyqo::Rect texRect;
-    texRect.pos = {{.x = (int16_t)c_texX[s_parity], .y = 0}};
-    texRect.size = {{.w = 64, .h = 192}};
-    gpu().uploadToVRAM(s_tex, texRect);
-
     buildBorder();
     drawBorder();
     command(0x01000000);  // flush the texture cache after the upload
-    command(tpageWord(s_parity));
+    command(c_tpage);
     drawScreen((zx::g_frame & 16) != 0);
 
+    for (uint32_t n = 0; n < 48; n++) gpu().chain(s_uploads[s_parity][n]);
     for (uint32_t i = 0; i < s_count; i++) gpu().chain(s_nodes[i]);
+
+#ifdef ZX_STATS
+    // In hblanks. Every five seconds or so.
+    s_stats.draw += (uint16_t)(COUNTERS[1].value - drawStart);
+    s_stats.guest += ran;
+    s_stats.shown++;
+    if (s_stats.time >= 5 * 15734) {
+        const auto& j = z80jit::stats();
+        ramsyscall_printf(
+            "ZX frame %u: %u guest and %u shown frames in %u ms, lost %u; us per guest frame: cpu %u (worst %u), "
+            "sound %u; us per picture %u; nodes %u dropped %u underruns %u; jit compiled %u flushes %u interp cycles %u\n",
+            zx::g_frame, s_stats.guest, s_stats.shown, s_stats.time * 1000 / 15734, s_stats.lost,
+            s_stats.cpu * 636 / 10 / s_stats.guest, s_stats.worst * 636 / 10, s_stats.sound * 636 / 10 / s_stats.guest,
+            s_stats.draw * 636 / 10 / s_stats.shown, s_count, s_dropped, zxsound::g_underruns, j.compiled, j.flushes,
+            j.interpCycles);
+        s_stats = {};
+    }
+#endif
 }
 
 }  // namespace

@@ -62,6 +62,7 @@ struct Bus {
 };
 
 typedef z80::Stop (*Core)(z80::State& st, uint32_t budget);
+z80::Stop interpCore(z80::State& st, uint32_t budget);
 
 extern uint8_t g_mem[65540];
 extern z80::State* g_cpu;
