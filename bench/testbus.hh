@@ -1,0 +1,57 @@
+/*
+
+MIT License
+
+Copyright (c) 2026 PCSX-Redux authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+*/
+
+#pragma once
+
+#include "z80.hh"
+
+// The little of a ZX Spectrum that z80test needs: RST 10h prints A, 1601h is a
+// no-op, and port FEh reads as BFh (no key, MIC low). RST 10h is an OUT to port 1.
+struct TestBus {
+    static inline uint32_t read(const uint8_t* mem, uint32_t a) { return mem[a]; }
+    static inline bool write(uint8_t* mem, uint32_t a, uint32_t v) {
+        mem[a] = v;
+        return false;
+    }
+    static inline uint32_t in(z80::State&, uint32_t port, uint32_t) { return (port & 1) ? 0xff : 0xbf; }
+    static bool out(z80::State& st, uint32_t port, uint32_t v, uint32_t cyc);
+};
+
+// Resets st and installs the stubs and the test image. The test returns to 0,
+// which holds a HALT.
+inline void loadTest(z80::State& st, uint8_t* mem, const uint8_t* image, uint32_t size) {
+    for (uint32_t i = 0; i < 65536; i++) mem[i] = 0;
+    for (uint32_t i = 0; i < size; i++) mem[0x8000 + i] = image[i];
+    mem[0x0000] = 0x76;
+    mem[0x0010] = 0xd3;
+    mem[0x0011] = 0x01;
+    mem[0x0012] = 0xc9;
+    mem[0x1601] = 0xc9;
+    st.mem = mem;
+    st.pc = 0x8000;
+    st.sp = 0x7ff0;
+    mem[0x7ff0] = mem[0x7ff1] = 0;
+}

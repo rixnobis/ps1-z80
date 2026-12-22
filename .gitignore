@@ -1,0 +1,9 @@
+*.o
+*.dep
+*.elf
+*.map
+*.ps-exe
+host/out/
+game/*.bin
+game/*.h
+bench/gen/
