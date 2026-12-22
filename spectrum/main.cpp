@@ -170,17 +170,40 @@ static void drawBorder() {
     }
 }
 
+// The bitmap as it is in VRAM. Four lines go up again when any of them changed.
+static uint32_t s_shown[48][32];
+static bool s_changed[48];
+
 static void buildTexture() {
+    static bool s_all = true;
     for (uint32_t n = 0; n < 48; n++) {
+        // Four lines 256 bytes apart.
+        const uint32_t* in = reinterpret_cast<const uint32_t*>(zx::g_mem + zx::pixelAddress(n * 4));
+        uint32_t* shown = s_shown[n];
+        uint32_t diff = s_all;
+        for (uint32_t i = 0; i < 8; i++, in++, shown += 4) {
+            const uint32_t a = in[0], b = in[64], c = in[128], d = in[192];
+            diff |= (a ^ shown[0]) | (b ^ shown[1]) | (c ^ shown[2]) | (d ^ shown[3]);
+            shown[0] = a, shown[1] = b, shown[2] = c, shown[3] = d;
+        }
+        s_changed[n] = diff != 0;
+        if (!diff) continue;
         uint32_t* out = s_uploads[s_parity][n].words;
         *out++ = 0xa0000000;
         *out++ = ((n * 4) << 16) | c_texX;
         *out++ = (4 << 16) | 64;
         for (uint32_t y = n * 4; y < n * 4 + 4; y++) {
-            const uint8_t* in = zx::g_mem + zx::pixelAddress(y);
-            for (uint32_t i = 0; i < 32; i++) *out++ = s_expand[*in++];
+            const uint32_t* line = reinterpret_cast<const uint32_t*>(zx::g_mem + zx::pixelAddress(y));
+            for (uint32_t i = 0; i < 8; i++, out += 4) {
+                const uint32_t v = *line++;
+                out[0] = s_expand[v & 0xff];
+                out[1] = s_expand[(v >> 8) & 0xff];
+                out[2] = s_expand[(v >> 16) & 0xff];
+                out[3] = s_expand[v >> 24];
+            }
         }
     }
+    s_all = false;
 }
 
 static void drawScreen(bool flashOn) {
@@ -358,7 +381,9 @@ void SpectrumScene::frame() {
     command(c_tpage);
     drawScreen((zx::g_frame & 16) != 0);
 
-    for (uint32_t n = 0; n < 48; n++) gpu().chain(s_uploads[s_parity][n]);
+    for (uint32_t n = 0; n < 48; n++) {
+        if (s_changed[n]) gpu().chain(s_uploads[s_parity][n]);
+    }
     for (uint32_t i = 0; i < s_count; i++) gpu().chain(s_nodes[i]);
 
 #ifdef ZX_STATS
@@ -370,11 +395,11 @@ void SpectrumScene::frame() {
         const auto& j = z80jit::stats();
         ramsyscall_printf(
             "ZX frame %u: %u guest and %u shown frames in %u ms, lost %u; us per guest frame: cpu %u (worst %u), "
-            "sound %u; us per picture %u; nodes %u dropped %u underruns %u; jit compiled %u flushes %u interp cycles %u\n",
+            "sound %u; us per picture %u; nodes %u dropped %u underruns %u; jit compiled %u flushes %u interp cycles %u, compiling %u ms, %u invalidations in %u ms\n",
             zx::g_frame, s_stats.guest, s_stats.shown, s_stats.time * 1000 / 15734, s_stats.lost,
             s_stats.cpu * 636 / 10 / s_stats.guest, s_stats.worst * 636 / 10, s_stats.sound * 636 / 10 / s_stats.guest,
             s_stats.draw * 636 / 10 / s_stats.shown, s_count, s_dropped, zxsound::g_underruns, j.compiled, j.flushes,
-            j.interpCycles);
+            j.interpCycles, j.compileTicks * 10 / 157, j.invalidations, j.killTicks * 10 / 157);
         s_stats = {};
     }
 #endif

@@ -68,6 +68,9 @@ struct Stats {
     uint32_t interpBlocks;
     uint32_t interpCycles;
     uint32_t singleSteps;
+    // In whatever Z80JIT_CLOCK counts, an expression of 16 bits.
+    uint32_t compileTicks;
+    uint32_t killTicks;
 };
 
 void init(z80::State& st);

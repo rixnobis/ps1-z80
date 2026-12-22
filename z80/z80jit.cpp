@@ -2187,6 +2187,15 @@ void emitTrampolines() {
     s_arenaBase = (s_tr.e.pos + 3) & ~3u;
 }
 
+// Time, for the statistics.
+inline uint16_t clockTick() {
+#ifdef Z80JIT_CLOCK
+    return Z80JIT_CLOCK;
+#else
+    return 0;
+#endif
+}
+
 void rebuildPages(State& st) {
     const uint8_t* p = g_codeBits;
     for (uint32_t i = 0; i < 256; i++, p += 32) {
@@ -2225,15 +2234,29 @@ void killRange(State& st, uint32_t lo, uint32_t hi) {
         }
     }
     if (!any) return;
+    // The pages those blocks came from are marked again from the live ones.
+    uint8_t touched[256] = {};
     uint32_t w = 0;
-    for (uint32_t i = 0; i < 8192; i++) g_codeBits[i] = 0;
     for (uint32_t i = 0; i < s_numRanges; i++) {
         const Range g = s_ranges[i];
-        if (s_blocks[g.block].dead) continue;
-        s_ranges[w++] = g;
-        for (uint32_t a = g.lo; a < (uint32_t)g.lo + g.len; a++) setBit(g_codeBits, a);
+        if (!s_blocks[g.block].dead) {
+            s_ranges[w++] = g;
+            continue;
+        }
+        for (uint32_t p = g.lo >> 8; p <= ((uint32_t)g.lo + g.len - 1) >> 8; p++) {
+            if (touched[p]) continue;
+            touched[p] = 1;
+            for (uint32_t k = 0; k < 32; k++) g_codeBits[p * 32 + k] = 0;
+        }
     }
     s_numRanges = w;
+    for (uint32_t i = 0; i < w; i++) {
+        const Range& g = s_ranges[i];
+        const uint32_t e = (uint32_t)g.lo + g.len;
+        if (touched[g.lo >> 8] || touched[(e - 1) >> 8]) {
+            for (uint32_t a = g.lo; a < e; a++) setBit(g_codeBits, a);
+        }
+    }
     rebuildPages(st);
     flushCache();
 }
@@ -2244,10 +2267,13 @@ void written(State& st, uint32_t a) {
     s_stats.invalidations++;
     if (testBit(s_written, a)) setBit(s_poisoned, a);
     setBit(s_written, a);
+    const uint16_t t0 = clockTick();
     killRange(st, a, a + 1);
+    s_stats.killTicks += (uint16_t)(clockTick() - t0);
 }
 
 uint32_t* compile(State& st, uint32_t start) {
+    const uint16_t t0 = clockTick();
     Translator& t = s_tr;
     if (s_arenaUsed + c_maxInsns * 80 > Z80JIT_ARENA_WORDS || s_numBlocks >= c_maxBlocks ||
         s_numRanges + c_maxInsns + 32 > c_maxRanges || s_numLinks + c_maxInsns + 1 > c_maxLinks) {
@@ -2401,6 +2427,7 @@ uint32_t* compile(State& st, uint32_t start) {
         if (l.target == start) *l.site = Enc::j((uint32_t)code);
     }
     flushCache();
+    s_stats.compileTicks += (uint16_t)(clockTick() - t0);
     return code;
 }
 

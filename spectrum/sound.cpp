@@ -40,6 +40,8 @@ static constexpr uint32_t c_blocksPerGroup = c_groupBytes / 16;
 static constexpr uint32_t c_spuAddress = 0x2000;
 static uint8_t s_group[c_groupBytes] __attribute__((aligned(4)));
 static uint32_t s_fill;     // samples in s_group
+static uint32_t s_inBlock;  // and in its current ADPCM block
+static uint8_t* s_at;       // whose samples start here
 static uint32_t s_queued;   // samples in the SPU, ever
 static uint32_t s_ticks;    // system clock / 8 since start, 96 per sample
 static uint16_t s_lastTick;
@@ -59,8 +61,10 @@ static void tick() {
 }
 
 static void clearGroup() {
-    for (uint32_t i = 0; i < c_groupBytes; i++) s_group[i] = 0;
-    s_fill = 0;
+    uint32_t* const w = reinterpret_cast<uint32_t*>(s_group);
+    for (uint32_t i = 0; i < c_groupBytes / 4; i++) w[i] = 0;
+    s_fill = s_inBlock = 0;
+    s_at = s_group + 2;
 }
 
 static void flush() {
@@ -77,10 +81,31 @@ static void flush() {
     clearGroup();
 }
 
-static inline void put(uint32_t level) {
-    const uint32_t b = s_fill / 28, k = s_fill % 28;
-    s_group[b * 16 + 2 + (k >> 1)] |= level << ((k & 1) * 4);
-    if (++s_fill == c_groupSamples) flush();
+// Adds samples of one level. s_at is the byte the next one goes to.
+static void put(uint32_t level, uint32_t count) {
+    const uint8_t both = level | (level << 4);
+    while (count) {
+        uint32_t n = 28 - s_inBlock;
+        if (n > count) n = count;
+        count -= n;
+        s_fill += n;
+        uint32_t k = s_inBlock;
+        s_inBlock += n;
+        if (level) {
+            uint8_t* p = s_at + (k >> 1);
+            if (k & 1) {
+                *p++ |= level << 4;
+                n--;
+            }
+            for (; n >= 2; n -= 2) *p++ = both;
+            if (n) *p = level;
+        }
+        if (s_inBlock == 28) {
+            s_inBlock = 0;
+            s_at += 16;
+            if (s_fill == c_groupSamples) flush();
+        }
+    }
 }
 
 void start() {
@@ -122,10 +147,18 @@ void frame() {
         const uint32_t to = (last ? zx::c_frameCycles : zx::g_events[i].t) << 10;
         while (s_next <= to) {
             if (out) s_high += s_next - t;
-            put((s_high * 7 + c_step / 2) / c_step);
+            // 361 / 2^22 is 7 / c_step.
+            put((s_high * 361 + (1 << 21)) >> 22, 1);
             t = s_next;
             s_high = 0;
             s_next += c_step;
+            // Whole samples until the speaker moves again.
+            if (to >= s_next + 4 * c_step) {
+                const uint32_t n = (to - t) / c_step;
+                put(out ? 7 : 0, n);
+                t += n * c_step;
+                s_next += n * c_step;
+            }
         }
         if (to > t) {
             if (out) s_high += to - t;

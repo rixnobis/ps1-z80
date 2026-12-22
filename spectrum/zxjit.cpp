@@ -27,4 +27,8 @@ SOFTWARE.
 // The recompiler, on the Spectrum's bus.
 #define Z80JIT_BUS_HEADER "../spectrum/spectrum.hh"
 #define Z80JIT_BUS zx::Bus
+#ifdef ZX_STATS
+#include "common/hardware/counters.h"
+#define Z80JIT_CLOCK COUNTERS[1].value
+#endif
 #include "../z80/z80jit.cpp"
