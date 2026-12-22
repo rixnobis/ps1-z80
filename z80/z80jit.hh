@@ -76,6 +76,8 @@ struct Stats {
 void init(z80::State& st);
 z80::Stop run(z80::State& st, uint32_t budget);
 const Stats& stats();
+// How many blocks may be translated until the next call. Without one, any number.
+void allowTranslations(uint32_t blocks);
 #ifdef Z80JIT_HOST
 // The bits of F that the code at st.pc can still read. The others may differ from
 // the interpreter's.

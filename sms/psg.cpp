@@ -148,7 +148,8 @@ void frame() {
             play(i, w.address);
             SPU_VOICES[i].sampleRate = w.pitch / n;
         }
-        SPU_VOICES[i].volumeLeft = SPU_VOICES[i].volumeRight = volume;
+        SPU_VOICES[i].volumeLeft = volume;
+        SPU_VOICES[i].volumeRight = volume;
     }
     if (s_noiseWritten) {
         // Writing the register restarts the shift register.
@@ -159,7 +160,8 @@ void frame() {
     uint32_t n = (s_noise & 3) == 3 ? s_period[2] : 0x10 << (s_noise & 3);
     if (n < 3) n = 3;
     SPU_VOICES[3].sampleRate = c_noisePitch / n;
-    SPU_VOICES[3].volumeLeft = SPU_VOICES[3].volumeRight = c_volume[s_attenuation[3]];
+    SPU_VOICES[3].volumeLeft = c_volume[s_attenuation[3]];
+    SPU_VOICES[3].volumeRight = c_volume[s_attenuation[3]];
 }
 
 }  // namespace psg

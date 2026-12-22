@@ -102,6 +102,7 @@ uint32_t s_arena[Z80JIT_ARENA_WORDS] __attribute__((aligned(16)));
 uint32_t s_arenaBase, s_arenaUsed;
 uint32_t* s_table[65536];
 uint8_t s_hot[65536];
+uint32_t s_allowed = 0xffffffff;
 uint8_t s_written[8192];   // translated bytes written once
 uint8_t s_poisoned[8192];  // and more than once
 bool s_countR;
@@ -2584,6 +2585,8 @@ void z80jit::invalidateRange(State& st, uint32_t lo, uint32_t hi) {
     for (uint32_t a = lo; a < hi; a++) s_hot[a] = 0;
 }
 
+void z80jit::allowTranslations(uint32_t blocks) { s_allowed = blocks; }
+
 Stop z80jit::run(State& st, uint32_t budget) {
     const uint32_t limit = st.cycles + budget;
     if (st.halted) return Stop::Halt;
@@ -2596,8 +2599,9 @@ Stop z80jit::run(State& st, uint32_t budget) {
                 // A start inside translated code is where an interrupt or a
                 // slow exit resumed, and mostly not worth a block of its own.
                 const bool covered = testBit(g_codeBits, pc);
-                s_hot[pc] = ++h;
-                if (h >= (covered ? c_thresholdCovered : c_threshold)) {
+                if (h < c_thresholdCovered) s_hot[pc] = ++h;
+                if (h >= (covered ? c_thresholdCovered : c_threshold) && s_allowed) {
+                    s_allowed--;
                     s_hot[pc] = 0;
                     b = compile(st, pc);
                     if (!b) s_hot[pc] = h = c_noTranslate;

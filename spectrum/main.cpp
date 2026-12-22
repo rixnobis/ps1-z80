@@ -296,6 +296,8 @@ void SpectrumScene::start(StartReason) {
 #else
     zx::init(&s_cpu, z80jit::run);
     z80jit::init(s_cpu);
+    // Stores to the ROM do nothing.
+    for (uint32_t page = 0; page < 0x40; page++) z80jit::setSlowPage(s_cpu, page, true);
 #endif
     zx::loadTap(c_tap, c_tap_len);
     zxsound::start();
@@ -350,6 +352,8 @@ void SpectrumScene::frame() {
 
     uint32_t ran = 0;
     while (s_guestTarget > zx::g_frame && ran < 2) {
+        // New code is interpreted until its turn to be translated comes.
+        z80jit::allowTranslations(2);
 #ifdef ZX_STATS
         const uint16_t t0 = COUNTERS[1].value;
         zx::runFrame();

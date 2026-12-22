@@ -69,7 +69,7 @@ struct VDP {
     bool lineIrq;
     uint8_t scrollY;        // register 9, which only counts from the next frame
     bool cramChanged;
-    uint8_t patternChanged[512];
+    uint8_t patternChanged[512] __attribute__((aligned(4)));  // any 32 bytes of VRAM
 };
 
 struct Bus {

@@ -60,8 +60,7 @@ make -C ps1-z80/sms
 `sms.ps-exe` runs a 48K Master System at 60 Hz, one guest frame per display frame.
 The VDP's mode-4 screen is drawn from a 4bpp texture of its 512 patterns, kept in
 up to four flip copies and re-uploaded only where VRAM changed; a register written
-mid-screen splits the picture there, so raster palette tricks (the sunset sky)
-come out right. CRAM is the CLUT. Sprites and the in-front background tiles draw
+mid-screen splits the picture there. CRAM is the CLUT, read once per frame. Sprites and the in-front background tiles draw
 over it. The SN76489 plays on four looping SPU voices (three squares and the noise
 shift register). The pad is a standard controller on port 1; the console PAUSE
 button is mapped to Start.

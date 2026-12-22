@@ -47,6 +47,13 @@ namespace {
 
 #define s_cpu (*(z80::State*)0x1f800000)
 
+// Translating takes a few milliseconds a block. New code is interpreted until
+// its turn comes, which keeps the frames even.
+#ifndef SMS_TRANSLATIONS
+#define SMS_TRANSLATIONS 2
+#endif
+constexpr uint32_t c_translations = SMS_TRANSLATIONS;
+
 constexpr uint32_t c_top = 24;  // the 192 lines in the middle of 240
 
 // VRAM: 32 patterns a row, 16 rows, one copy per texture page. Four CLUTs below:
@@ -63,29 +70,64 @@ struct Node {
     uint32_t count;
     size_t getActualFragmentSize() const { return count; }
 };
-constexpr uint32_t c_maxDraws = 700;
+// Rectangles, linked so that the whole list goes to the GPU's chain at once.
+template <uint32_t N>
+struct List {
+    Node<12> nodes[N];
+    uint32_t count;
+};
 constexpr uint32_t c_maxUploads = 512;
-// The chain of one frame is drawn while the next one is made.
+// What one frame sends is drawn while the next one is made. The background is
+// kept for as long as it stays the same.
 struct Chain {
     Node<35> cluts;
     Node<11> uploads[c_maxUploads];
     Node<1> flush;
-    Node<12> draws[c_maxDraws];
+    List<700> back;
+    List<700> front;
+    List<140> sprites;
+    List<140> border;
+    uint32_t version;
 };
 Chain s_chains[2];
 Chain* s_chain;
-uint32_t s_drawCount, s_uploadCount, s_dropped;
-uint32_t s_page;  // the texture page the list has selected, or 4
+uint32_t s_uploadCount, s_dropped;
+
+// The list being made.
+Node<12>* s_nodes;
+uint32_t s_count, s_max;
+uint32_t s_page;  // the texture page it has selected, or 4
+
+template <uint32_t N>
+void open(List<N>& l) {
+    s_nodes = l.nodes;
+    s_count = 0;
+    s_max = N;
+    s_page = 4;
+}
+
+template <uint32_t N>
+void close(List<N>& l) {
+    l.count = s_count;
+    for (uint32_t i = 0; i + 1 < s_count; i++) {
+        l.nodes[i].head = (l.nodes[i].count << 24) | (reinterpret_cast<uintptr_t>(&l.nodes[i + 1].head) & 0xffffff);
+    }
+}
+
+template <uint32_t N>
+void chain(psyqo::GPU& gpu, List<N>& l) {
+    if (l.count) gpu.chain(&l.nodes[0], &l.nodes[l.count - 1]);
+}
 
 uint32_t* reserve(uint32_t words) {
-    if (s_drawCount == 0 || s_chain->draws[s_drawCount - 1].count + words > 12) {
-        if (s_drawCount == c_maxDraws) {
+    if (s_count == 0 || s_nodes[s_count - 1].count + words > 12) {
+        if (s_count == s_max) {
             s_dropped++;
             return nullptr;
         }
-        s_chain->draws[s_drawCount++].count = 0;
+        s_nodes[s_count++].count = 0;
     }
-    auto& n = s_chain->draws[s_drawCount - 1];
+    auto& n = s_nodes[s_count - 1];
     uint32_t* const p = n.words + n.count;
     n.count += words;
     return p;
@@ -107,11 +149,8 @@ void rectangle(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t cram) {
 uint8_t s_have[512];
 uint32_t s_spread[256], s_spreadFlipped[256];
 
-// Makes sure a pattern is in VRAM. The copies are x flip + 2 * y flip.
-bool need(uint32_t pattern, uint32_t copy) {
-    if ((s_have[pattern] >> copy) & 1) return true;
-    if (s_uploadCount == c_maxUploads) return false;
-    s_have[pattern] |= 1 << copy;
+// Sends a pattern to VRAM. The copies are x flip + 2 * y flip.
+void upload(uint32_t pattern, uint32_t copy) {
     uint32_t* w = s_chain->uploads[s_uploadCount++].words;
     w[0] = 0xa0000000;
     w[1] = ((pattern >> 5) << 19) | (c_texX + copy * 64 + (pattern & 31) * 2);
@@ -124,6 +163,17 @@ bool need(uint32_t pattern, uint32_t copy) {
     for (uint32_t i = 0; i < 8; i++, p += step) {
         *w++ = t[p[0]] | (t[p[1]] << 1) | (t[p[2]] << 2) | (t[p[3]] << 3);
     }
+}
+
+bool s_incomplete;  // there was no room for an upload
+bool need(uint32_t pattern, uint32_t copy) {
+    if ((s_have[pattern] >> copy) & 1) return true;
+    if (s_uploadCount == c_maxUploads) {
+        s_incomplete = true;
+        return false;
+    }
+    s_have[pattern] |= 1 << copy;
+    upload(pattern, copy);
     return true;
 }
 
@@ -228,29 +278,79 @@ void sprites() {
     }
 }
 
+// Whether the background is still the one in the lists.
+bool sameBackground(bool namesChanged) {
+    static sms::Span s_last[sms::c_maxSpans];
+    static uint32_t s_lastCount;
+    static uint8_t s_lastScroll;
+    bool same = !namesChanged && !s_incomplete && s_lastCount == sms::g_spanCount && s_lastScroll == sms::g_vdp.scrollY;
+    for (uint32_t i = 0; i < sms::g_spanCount; i++) {
+        const sms::Span &a = s_last[i], &b = sms::g_spans[i];
+        same = same && a.line == b.line && a.mode == b.mode && a.control == b.control && a.names == b.names &&
+               a.scrollX == b.scrollX;
+        s_last[i] = b;
+    }
+    s_lastCount = sms::g_spanCount;
+    s_lastScroll = sms::g_vdp.scrollY;
+    s_incomplete = false;
+    return same;
+}
+
 void draw() {
     sms::VDP& v = sms::g_vdp;
-    for (uint32_t i = 0; i < 512; i++) {
-        if (v.patternChanged[i]) v.patternChanged[i] = s_have[i] = 0;
+    static uint32_t s_version = 0;
+    s_uploadCount = 0;
+    bool namesChanged = false;
+    for (uint32_t i = 0; i < 512; i += 4) {
+        uint32_t& four = *reinterpret_cast<uint32_t*>(v.patternChanged + i);
+        if (!four) continue;
+        for (uint32_t k = i; k < i + 4; k++) {
+            if (!v.patternChanged[k]) continue;
+            for (uint32_t n = 0; n < sms::g_spanCount; n++) {
+                const uint32_t base = (sms::g_spans[n].names & 0x0e) << 5;
+                namesChanged = namesChanged || (k >= base && k < base + 56);
+            }
+            // The copies the lists may refer to are kept up to date.
+            const uint32_t have = s_have[k];
+            for (uint32_t c = 0; c < 4; c++) {
+                if (!((have >> c) & 1)) continue;
+                if (s_uploadCount < c_maxUploads) {
+                    upload(k, c);
+                } else {
+                    s_have[k] &= ~(1 << c);
+                    s_incomplete = true;
+                }
+            }
+        }
+        four = 0;
     }
-    s_drawCount = s_uploadCount = 0;
-    s_page = 4;
-    s_front = false;
     auto spans = [&](auto&& f) {
         for (uint32_t i = 0; i < sms::g_spanCount; i++) {
             f(sms::g_spans[i], sms::g_spans[i].line, i + 1 < sms::g_spanCount ? sms::g_spans[i + 1].line : 192);
         }
     };
-    spans([&](const sms::Span& s, uint32_t from, uint32_t to) {
-        if (s.control & 0x40) background(s, from, to, false);
-    });
-    sprites();
-    if (s_front) {
+    if (!sameBackground(namesChanged)) s_version++;
+    if (s_chain->version != s_version) {
+        s_chain->version = s_version;
+        s_front = false;
+        open(s_chain->back);
         spans([&](const sms::Span& s, uint32_t from, uint32_t to) {
-            if (s.control & 0x40) background(s, from, to, true);
+            if (s.control & 0x40) background(s, from, to, false);
         });
+        close(s_chain->back);
+        open(s_chain->front);
+        if (s_front) {
+            spans([&](const sms::Span& s, uint32_t from, uint32_t to) {
+                if (s.control & 0x40) background(s, from, to, true);
+            });
+        }
+        close(s_chain->front);
     }
+    open(s_chain->sprites);
+    sprites();
+    close(s_chain->sprites);
     // The border, over anything that stuck out, and what is blanked.
+    open(s_chain->border);
     spans([&](const sms::Span& s, uint32_t from, uint32_t to) {
         const uint32_t backdrop = v.cram[16 + (s.backdrop & 15)];
         if (!(s.control & 0x40)) {
@@ -262,6 +362,7 @@ void draw() {
     const uint32_t backdrop = v.cram[16 + (v.reg[7] & 15)];
     rectangle(0, -(int32_t)c_top, 256, c_top, backdrop);
     rectangle(0, 192, 256, 240 - 192 - c_top, backdrop);
+    close(s_chain->border);
 }
 
 void send(psyqo::GPU& gpu) {
@@ -282,7 +383,10 @@ void send(psyqo::GPU& gpu) {
     }
     for (uint32_t i = 0; i < s_uploadCount; i++) gpu.chain(s_chain->uploads[i]);
     gpu.chain(s_chain->flush);
-    for (uint32_t i = 0; i < s_drawCount; i++) gpu.chain(s_chain->draws[i]);
+    chain(gpu, s_chain->back);
+    chain(gpu, s_chain->sprites);
+    chain(gpu, s_chain->front);
+    chain(gpu, s_chain->border);
 }
 
 class SMSApp final : public psyqo::Application {
@@ -336,7 +440,7 @@ void SMSScene::start(StartReason) {
 
 #ifdef SMS_STATS
 struct {
-    uint32_t cpu, worst, draw, time, frames, uploads;
+    uint32_t cpu, worst, draw, time, frames, uploads, guest;
 } s_stats;
 #endif
 
@@ -355,11 +459,28 @@ void SMSScene::frame() {
     if (down(B::Start) && !s_start) sms::pause();
     s_start = down(B::Start);
 
-    s_chain = &s_chains[sms::g_frame & 1];
+    // One frame of the guest per vertical blank. When a picture came late the next
+    // one covers two, so the game itself does not slow down.
+    static uint32_t s_vblanks = gpu().getFrameCount() - 1, s_due = 0;
+    const uint32_t vblanks = gpu().getFrameCount();
+    s_due += vblanks - s_vblanks;
+    s_vblanks = vblanks;
+    if (s_due > 4) s_due = 4;
+    auto run = [&]() {
+        uint32_t n = 0;
+        for (; s_due && n < 2; n++, s_due--) {
+            z80jit::allowTranslations(c_translations);
+            sms::runFrame();
+            psg::frame();
+        }
+        return n;
+    };
+
+    static uint32_t s_parity;
+    s_chain = &s_chains[s_parity ^= 1];
 #ifdef SMS_STATS
     const uint16_t t0 = COUNTERS[1].value;
-    sms::runFrame();
-    psg::frame();
+    s_stats.guest += run();
     const uint16_t t1 = COUNTERS[1].value;
     draw();
     send(gpu());
@@ -375,17 +496,16 @@ void SMSScene::frame() {
     if (++s_stats.frames == 300) {
         const auto& j = z80jit::stats();
         ramsyscall_printf(
-            "SMS frame %u: 300 frames in %u ms; us per frame: cpu %u (worst %u), picture %u; uploads %u, draws %u "
+            "SMS frame %u: 300 pictures and %u frames in %u ms; us per picture: cpu %u (worst %u), drawing %u; uploads %u, draws %u "
             "dropped %u spans %u; jit compiled %u flushes %u interp cycles %u, compiling %u ms, %u slow exits, %u "
             "invalidations in %u ms\n",
-            sms::g_frame, s_stats.time * 100 / 1573, s_stats.cpu * 636 / 3000, s_stats.worst * 636 / 10,
-            s_stats.draw * 636 / 3000, s_stats.uploads, s_drawCount, s_dropped, sms::g_spanCount, j.compiled, j.flushes,
+            sms::g_frame, s_stats.guest, s_stats.time * 100 / 1573, s_stats.cpu * 636 / 3000, s_stats.worst * 636 / 10,
+            s_stats.draw * 636 / 3000, s_stats.uploads, s_chain->back.count, s_dropped, sms::g_spanCount, j.compiled, j.flushes,
             j.interpCycles, j.compileTicks * 10 / 157, j.exitsSlow, j.invalidations, j.killTicks * 10 / 157);
         s_stats = {};
     }
 #else
-    sms::runFrame();
-    psg::frame();
+    run();
     draw();
     send(gpu());
 #endif
