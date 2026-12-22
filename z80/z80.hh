@@ -49,7 +49,8 @@ struct State {
     uint8_t* mem;
     uint16_t af, bc, de, hl, ix, iy, sp, pc;
     uint16_t af2, bc2, de2, hl2;
-    uint8_t i, r, iff1, iff2, im, halted, eiShadow, pad;
+    uint8_t i, r, iff1, iff2, im, halted, eiShadow;
+    uint8_t usesR;  // R has been used, so the recompiler has to count it
     // Recompiler interface.
     int32_t budget;
     uint32_t reason;
@@ -58,9 +59,12 @@ struct State {
     uint32_t saved[12];
     uint8_t map8[256];
     uint8_t map16[256];
+    uint8_t szp[256];
 };
 
-enum class Stop { Budget, Smc, Request };
+// Halt means the CPU is stopped until an interrupt. The clock is left at the end
+// of the HALT; skipHalt() advances it.
+enum class Stop { Budget, Smc, Request, Halt };
 
 extern uint8_t g_sz[256];    // S, Z and bits 3 and 5 of a result
 extern uint8_t g_szp[256];   // the same plus even parity
@@ -80,6 +84,13 @@ struct FlatBus {
     static inline uint32_t in(State&, uint32_t, uint32_t) { return 0xff; }
     static inline bool out(State&, uint32_t, uint32_t, uint32_t) { return false; }
 };
+
+// Lets a halted CPU idle for at least the given number of T-states.
+inline void skipHalt(State& st, uint32_t cycles) {
+    const uint32_t n = (cycles + 3) >> 2;
+    st.cycles += n << 2;
+    st.r = (st.r & 0x80) | ((st.r + n) & 0x7f);
+}
 
 // Accepts a maskable interrupt if the CPU would. The data bus reads as 0xff.
 inline bool interrupt(State& st) {
@@ -115,7 +126,7 @@ __attribute__((noinline)) Stop run(State& st, uint32_t budget) {
     uint32_t ea, v, t, op;
     bool smcHit = false, request = false;
 
-    if (st.halted) goto halted;
+    if (st.halted) return Stop::Halt;
     st.eiShadow = 0;
 
 #define T(n) cyc += (n)
@@ -263,13 +274,7 @@ __attribute__((noinline)) Stop run(State& st, uint32_t budget) {
             case 0x76:
                 T(4);
                 st.halted = 1;
-            halted:
-                if ((int32_t)(limit - cyc) > 0) {
-                    t = (limit - cyc + 3) >> 2;
-                    m1 += t;
-                    cyc += t << 2;
-                }
-                break;
+                goto done;
 #define ALU(base, OP)                               \
             case base: OP(gB); T(4); break;         \
             case base + 1: OP(gC); T(4); break;     \
@@ -402,9 +407,9 @@ __attribute__((noinline)) Stop run(State& st, uint32_t budget) {
                     case 0x56: case 0x76: st.im = 1; T(8); break;
                     case 0x5e: case 0x7e: st.im = 2; T(8); break;
                     case 0x47: st.i = a; T(9); break;
-                    case 0x4f: st.r = a; m1 = 0; T(9); break;
+                    case 0x4f: st.r = a; m1 = 0; st.usesR = 1; T(9); break;
                     case 0x57: a = st.i; f = (f & CF) | g_sz[a] | (st.iff2 ? PF : 0); T(9); break;
-                    case 0x5f: a = (st.r & 0x80) | ((st.r + m1) & 0x7f); f = (f & CF) | g_sz[a] | (st.iff2 ? PF : 0); T(9); break;
+                    case 0x5f: a = (st.r & 0x80) | ((st.r + m1) & 0x7f); st.usesR = 1; f = (f & CF) | g_sz[a] | (st.iff2 ? PF : 0); T(9); break;
                     case 0x67:
                         v = RD(hl);
                         WR(hl, ((a << 4) | (v >> 4)) & 0xff);
@@ -577,6 +582,7 @@ done:
     st.hl = hl;
     st.r = (st.r & 0x80) | ((st.r + m1) & 0x7f);
     if (Smc && smcHit) return Stop::Smc;
+    if (st.halted) return Stop::Halt;
     return request ? Stop::Request : Stop::Budget;
 }
 

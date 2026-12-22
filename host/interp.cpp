@@ -32,7 +32,7 @@ SOFTWARE.
 
 #include "../bench/testbus.hh"
 
-static uint8_t s_mem[65536];
+static uint8_t s_mem[65540];
 static z80::State s_st;
 
 void testLine(const char* line) { puts(line); }

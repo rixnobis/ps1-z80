@@ -34,6 +34,8 @@ struct TestBus {
     static inline uint32_t read(const uint8_t* mem, uint32_t a) { return mem[a]; }
     static inline bool write(uint8_t* mem, uint32_t a, uint32_t v) {
         mem[a] = v;
+        // The recompiler reads a pair at ffff as two adjacent bytes.
+        if (a == 0) mem[0x10000] = v;
         return false;
     }
     static inline uint32_t in(z80::State&, uint32_t port, uint32_t) { return (port & 1) ? 0xff : 0xbf; }

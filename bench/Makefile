@@ -11,9 +11,10 @@ else
 CPPFLAGS += -DNOJIT
 endif
 
-CPPFLAGS += -I../nugget -I../z80
+CPPFLAGS += -I. -I../nugget -I../z80
 CXXFLAGS = -std=c++20
 CPPFLAGS += -O3 $(EXTRA)
+CPPFLAGS += -DZ80JIT_BUS_HEADER='"testbus.hh"' -DZ80JIT_BUS=TestBus
 
 include ../nugget/psyqo/psyqo.mk
 

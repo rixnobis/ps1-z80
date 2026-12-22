@@ -43,7 +43,7 @@ SOFTWARE.
 
 namespace {
 
-uint8_t s_ram[65536] __attribute__((aligned(16)));
+uint8_t s_ram[65540] __attribute__((aligned(16)));
 #define s_cpu (*(z80::State*)0x1f800000)
 
 class Bench final : public psyqo::Application {
@@ -125,7 +125,7 @@ bool runTest(bool jit) {
     const uint32_t cycles = runToHalt(jit);
     const char* const core = jit ? "JIT" : "INTERP";
     report(core, "z80doc", cycles);
-    const bool pass = g_testPassed && !g_testFailures && cycles == 1139772552;
+    const bool pass = g_testPassed && !g_testFailures && cycles == 1139732412;
     ramsyscall_printf("Z80 %s z80doc: PASS=%d\n", core, pass);
     return pass;
 }
@@ -163,6 +163,10 @@ Result runGame(unsigned kernel, bool jit) {
 bool runBench() {
     bool pass = true;
     z80::initTables();
+#ifdef MEASURE
+    for (unsigned k = 0; k < 9; k++) (void)runGame(k, true);
+    pass = runTest(true);
+#else
     for (unsigned k = 0; k < 9; k++) {
         const Result i = runGame(k, false);
 #ifndef NOJIT
@@ -179,6 +183,7 @@ bool runBench() {
 #endif
 #ifndef NOTESTINTERP
     pass = runTest(false) && pass;
+#endif
 #endif
     ramsyscall_printf("Z80: end PASS=%d\n", pass);
     return pass;
