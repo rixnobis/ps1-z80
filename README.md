@@ -1,15 +1,22 @@
 # ps1-z80
 
 A Z80 on the PlayStation, built on [nugget](https://github.com/pcsx-redux/nugget) and PSYQo: an interpreter, and a
-recompiler that translates Z80 code to MIPS as it runs. T-states are exact on both.
+recompiler that translates Z80 code to MIPS as it runs. T-states are exact on both. On top of the cores there is a
+ZX Spectrum 48K that plays a real game with a pad, picture and beeper on a console.
 
 - `z80/`: the two cores. `z80.hh` is the interpreter, `z80jit.cpp` the recompiler.
 - `bench/`: a PlayStation program that checks and times them.
 - `game/`: a synthetic game frame in Z80 assembly (tile map, masked sprites, entities, collisions, blit), used as a
   workload. It assembles with sjasmplus.
-- `host/`: the same checks on a PC. The generated MIPS code runs in a small R3000 interpreter there.
-- `tests/`: [z80test](https://github.com/raxoft/z80test) by Patrik Rak (MIT, see `z80test-license.txt`), and T-states
-  transcribed from Zilog's user manual.
+- `spectrum/`: a ZX Spectrum 48K. `spectrum.{hh,cpp}` is the machine (ULA port, Kempston, a ROM-free tape loader),
+  `zxjit.cpp` puts the recompiler on its bus, `sound.{hh,cpp}` turns the beeper into an SPU voice, and `main.cpp` is
+  the PlayStation program: picture, border, sound and pad.
+- `host/`: the same checks on a PC. The generated MIPS code runs in a small R3000 interpreter there. `host/zx` runs a
+  Spectrum program and reports which ROM addresses it touches and what the screen looks like.
+- `tests/`: [z80test](https://github.com/raxoft/z80test) by Patrik Rak (MIT, see `tests/z80test-license.txt`), and
+  T-states transcribed from Zilog's user manual.
+
+## The cores
 
 ```
 git clone --recursive https://github.com/rixnobis/ps1-z80
@@ -18,7 +25,27 @@ make -C ps1-z80/bench
 make -C ps1-z80/host check
 ```
 
-`make check` needs a compiler that can build 32-bit x86 programs.
+`make check` needs a compiler that can build 32-bit x86 programs. Not implemented: the internal WZ register and the
+dependence of SCF and CCF on the previous instruction, which only show in the undocumented flag bits 3 and 5.
 
-Not implemented: the internal WZ register and the dependence of SCF and CCF on the previous instruction, which only show
-in the undocumented flag bits 3 and 5.
+On a SCPH-1001 the recompiler runs the z80test documented-flags suite at 17 MHz and a game-shaped frame at 27 MHz; the
+interpreter, 3.4 and 5 MHz. The Z80 in a Spectrum is 3.5 MHz.
+
+## The Spectrum
+
+```
+make -C ps1-z80/spectrum
+```
+
+`spectrum.ps-exe` boots a 48K Spectrum, loads a game and plays it: 256x192 of picture drawn as a 4bpp texture of the
+screen with one CLUT per attribute, the border from the port FEh writes, the beeper through a looping SPU voice, and the
+pad as a Kempston joystick (the D-pad and cross) plus a few keys for the menu (start presses 2 to begin, select ends a
+game). The guest is paced to 50 Hz off the hblank counter.
+
+The game is [Black Star](https://www.usebox.net/jjm/blackstar/) by Juan J. Martinez, a 48K beeper shoot-'em-up released
+under the MIT licence. It brings its own interrupt handler, keyboard scan and font, so it runs with no ZX Spectrum ROM
+at all; the loader in `spectrum.cpp` carries out its BASIC loader directly. The build fetches the tape from usebox.net
+and checks its SHA-256; it is not kept in this tree. To play a different game, point the Makefile at another 48K tape
+whose loader is the usual `CLEAR` / `LOAD ""CODE` / `RANDOMIZE USR` and which does not depend on the ROM.
+
+Not modelled: contended memory, the floating bus, the 128K banks and AY chip, tape audio.
