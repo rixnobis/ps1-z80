@@ -7,3 +7,8 @@ host/out/
 game/game.lst
 game/*.h
 bench/gen/
+
+game.h
+blackstr.tap
+blackstar.zip
+README.txt
