@@ -33,91 +33,110 @@ namespace sms {
 uint8_t g_mem[65540] __attribute__((aligned(16)));
 z80::State* g_cpu;
 VDP g_vdp;
-RegWrite g_regWrites[c_maxRegWrites];
-uint32_t g_regWriteCount;
+Span g_spans[c_maxSpans];
+uint32_t g_spanCount;
 uint8_t g_port1 = 0xff, g_port2 = 0xff;
 uint32_t g_frame;
 
 static Core s_core;
 static uint32_t s_frameStart;
-static uint32_t s_curLine;
+static bool s_pause;
 
 z80::Stop interpCore(z80::State& st, uint32_t budget) { return z80::run<false, false, Bus>(st, budget); }
 
-static void writeReg(uint8_t r, uint8_t value, uint32_t line) {
-    g_vdp.reg[r] = value;
-    if (g_regWriteCount < c_maxRegWrites) {
-        g_regWrites[g_regWriteCount++] = {(uint16_t)line, r, value};
-    }
+static inline uint32_t lineAt(uint32_t cyc) { return (cyc - s_frameStart) / c_lineCycles; }
+
+static void openSpan(uint32_t line) {
+    const VDP& v = g_vdp;
+    if (g_spanCount && g_spans[g_spanCount - 1].line == line) g_spanCount--;
+    g_spans[g_spanCount++] = {(uint16_t)line, v.reg[0], v.reg[1], v.reg[2], v.reg[7], v.reg[8]};
 }
 
-uint32_t Bus::in(z80::State& st, uint32_t port, uint32_t cyc) {
+// Returns true if the interrupts have to be looked at again.
+static bool writeRegister(uint32_t r, uint8_t value, uint32_t line) {
     VDP& v = g_vdp;
-    if ((port & 0xc0) == 0x80) {
-        if (port & 1) {
-            // Status: the three flags, then everything clears.
-            const uint8_t s = v.status | 0x1f;
-            v.status = 0;
-            v.latched = false;
-            v.frameIrq = v.lineIrq = false;
-            return s;
-        }
-        const uint8_t r = v.readBuffer;
-        v.readBuffer = v.vram[v.addr & 0x3fff];
-        v.addr = (v.addr + 1) & 0x3fff;
-        return r;
-    }
-    if ((port & 0xc0) == 0x40) {
-        // 0x7e: V counter (the line). 0x7f: H counter, unimplemented.
-        if (port & 1) return 0;
-        const uint32_t line = (cyc - s_frameStart) / c_lineCycles;
-        return line < 0xdb ? line : line - 6;  // NTSC foldback above 0xda
-    }
-    if ((port & 0xc0) == 0xc0) return (port & 1) ? g_port2 : g_port1;
-    return 0xff;
+    const uint8_t old = v.reg[r];
+    if (old == value) return false;
+    v.reg[r] = value;
+    // What is written during a line shows from the next one.
+    if ((r <= 2 || r == 7 || r == 8) && line + 1 < c_activeLines) openSpan(line + 1);
+    return (r == 0 && (value & ~old & 0x10)) || (r == 1 && (value & ~old & 0x20)) || r == 10;
 }
 
-bool Bus::out(z80::State& st, uint32_t port, uint32_t v, uint32_t cyc) {
-    VDP& vdp = g_vdp;
-    if ((port & 0xc0) == 0x40) {
-        psg::write(v, cyc - s_frameStart);
-        return false;
-    }
-    if ((port & 0xc0) == 0x80) {
-        if (port & 1) {
-            // Control port: a latched pair.
-            if (!vdp.latched) {
-                vdp.addr = (vdp.addr & 0x3f00) | v;
-                vdp.latched = true;
-            } else {
-                vdp.latched = false;
-                vdp.addr = (vdp.addr & 0xff) | ((v & 0x3f) << 8);
-                vdp.code = v >> 6;
-                if (vdp.code == 0) {
-                    vdp.readBuffer = vdp.vram[vdp.addr & 0x3fff];
-                    vdp.addr = (vdp.addr + 1) & 0x3fff;
-                } else if (vdp.code == 2) {
-                    writeReg((vdp.addr >> 8) & 0x0f, vdp.addr & 0xff, (cyc - s_frameStart) / c_lineCycles);
-                }
-            }
-        } else {
-            vdp.latched = false;
-            if (vdp.code == 3) {
-                vdp.cram[vdp.addr & 0x1f] = v;
-            } else {
-                vdp.vram[vdp.addr & 0x3fff] = v;
-            }
-            vdp.readBuffer = v;
-            vdp.addr = (vdp.addr + 1) & 0x3fff;
+uint32_t Bus::in(z80::State&, uint32_t port, uint32_t cyc) {
+    VDP& v = g_vdp;
+    switch (port & 0xc1) {
+        case 0x40: {
+            const uint32_t line = lineAt(cyc);
+            return (line <= 0xda ? line : line - 6) & 0xff;
         }
-        return false;
+        case 0x80: {
+            const uint8_t r = v.readBuffer;
+            v.readBuffer = v.vram[v.addr];
+            v.addr = (v.addr + 1) & 0x3fff;
+            v.latched = false;
+            return r;
+        }
+        case 0x81: {
+            const uint8_t r = v.frameIrq ? 0x9f : 0x1f;
+            v.latched = v.frameIrq = v.lineIrq = false;
+            return r;
+        }
+        case 0xc0:
+            return g_port1;
+        case 0xc1:
+            return g_port2;
+        default:
+            return 0xff;
     }
-    // 0x3e/0x3f memory and I/O control, and anything else: ignored.
-    return false;
+}
+
+bool Bus::out(z80::State&, uint32_t port, uint32_t value, uint32_t cyc) {
+    VDP& v = g_vdp;
+    switch (port & 0xc1) {
+        case 0x40:
+        case 0x41:
+            psg::write(value);
+            return false;
+        case 0x80: {
+            v.latched = false;
+            v.readBuffer = value;
+            const uint32_t a = v.addr;
+            v.addr = (a + 1) & 0x3fff;
+            if (v.code == 3) {
+                v.cram[a & 0x1f] = value & 0x3f;
+                v.cramChanged = true;
+            } else if (v.vram[a] != value) {
+                v.vram[a] = value;
+                v.patternChanged[a >> 5] = 1;
+            }
+            return false;
+        }
+        case 0x81:
+            if (!v.latched) {
+                v.addr = (v.addr & 0x3f00) | value;
+                v.latched = true;
+                return false;
+            }
+            v.latched = false;
+            v.addr = (v.addr & 0xff) | ((value & 0x3f) << 8);
+            v.code = value >> 6;
+            if (v.code == 0) {
+                v.readBuffer = v.vram[v.addr];
+                v.addr = (v.addr + 1) & 0x3fff;
+            } else if (v.code == 2) {
+                return writeRegister(value & 0x0f, v.addr & 0xff, lineAt(cyc));
+            }
+            return false;
+        default:
+            return false;
+    }
 }
 
 bool Bus::write(uint8_t* mem, uint32_t a, uint32_t v) {
-    if (a >= 0xc000) mem[a] = v;  // 8K RAM and the mapper image; ROM is read-only
+    if (a < 0xc000) return false;
+    mem[a] = v;
+    if (a >= 0xe000) mem[a - 0x2000] = v;
     return false;
 }
 
@@ -130,49 +149,66 @@ void init(z80::State* cpu, Core core, const uint8_t* rom, uint32_t romSize) {
     if (romSize > 0xc000) romSize = 0xc000;
     for (uint32_t i = 0; i < romSize; i++) g_mem[i] = rom[i];
     g_mem[0x10000] = g_mem[0];
-    VDP& v = g_vdp;
-    for (uint32_t i = 0; i < sizeof(v); i++) ((uint8_t*)&v)[i] = 0;
+    p = (uint8_t*)&g_vdp;
+    for (uint32_t i = 0; i < sizeof(g_vdp); i++) p[i] = 0;
+    for (uint32_t i = 0; i < 512; i++) g_vdp.patternChanged[i] = 1;
+    g_vdp.cramChanged = true;
     cpu->mem = g_mem;
-    cpu->af = cpu->bc = cpu->de = cpu->hl = cpu->ix = cpu->iy = 0xffff;
+    cpu->af = 0xffff;
     cpu->sp = 0xdff0;
-    cpu->pc = 0;
-    g_frame = g_regWriteCount = 0;
+    g_frame = g_spanCount = 0;
     s_frameStart = 0;
-    psg::start();
+    s_pause = false;
 }
+
+void pause() { s_pause = true; }
 
 void runFrame() {
     z80::State& c = *g_cpu;
     VDP& v = g_vdp;
-    g_regWriteCount = 0;
-    for (uint32_t line = 0; line < c_lines; line++) {
-        s_curLine = line;
-        const uint32_t lineEnd = s_frameStart + (line + 1) * c_lineCycles;
-        // The line-interrupt counter runs over the active lines and the first
-        // blanking one, then reloads through the rest of the frame.
-        if (line <= c_activeLines) {
-            if (v.lineLeft == 0) {
+    g_spanCount = 0;
+    openSpan(0);
+    v.scrollY = v.reg[9];
+    if (s_pause) {
+        s_pause = false;
+        z80::nmi(c);
+    }
+    uint32_t started = 0;  // lines
+    for (;;) {
+        const uint32_t now = lineAt(c.cycles);
+        for (; started <= now && started < c_lines; started++) {
+            // The line counter goes down on the active lines and the one after,
+            // and is held at its reload value on the others.
+            if (started > c_activeLines) {
+                v.lineLeft = v.reg[10];
+            } else if (v.lineLeft == 0) {
                 v.lineLeft = v.reg[10];
                 v.lineIrq = true;
             } else {
                 v.lineLeft--;
             }
-        } else {
-            v.lineLeft = v.reg[10];
+            if (started == c_activeLines + 1) v.frameIrq = true;
         }
-        if (line == c_activeLines) {
-            v.status |= 0x80;
-            v.frameIrq = true;
-        }
-        const bool want = (v.frameIrq && (v.reg[1] & 0x20)) || (v.lineIrq && (v.reg[0] & 0x10));
-        if (want) z80::interrupt(c);
-        while ((int32_t)(lineEnd - c.cycles) > 0) {
-            if (s_core(c, lineEnd - c.cycles) == z80::Stop::Halt) {
-                z80::skipHalt(c, lineEnd - c.cycles);
+        if (now >= c_lines) break;
+
+        uint32_t until = now <= c_activeLines ? c_activeLines + 1 : c_lines;
+        if ((v.frameIrq && (v.reg[1] & 0x20)) || (v.lineIrq && (v.reg[0] & 0x10))) {
+            if (!z80::interrupt(c) && c.iff1) {
+                // Right after an EI.
+                if (s_core(c, 1) == z80::Stop::Halt) z80::skipHalt(c, 4);
+                continue;
             }
+            // Until the program has dealt with it.
+            until = now + 1;
+        } else if (v.reg[0] & 0x10) {
+            const uint32_t next = now + 1 + v.lineLeft;
+            if (next < until) until = next;
+        }
+        const uint32_t end = s_frameStart + until * c_lineCycles;
+        if (s_core(c, end - c.cycles) == z80::Stop::Halt && (int32_t)(end - c.cycles) > 0) {
+            z80::skipHalt(c, end - c.cycles);
         }
     }
-    psg::frame();
     s_frameStart += c_frameCycles;
     g_frame++;
 }

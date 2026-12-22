@@ -112,6 +112,18 @@ inline bool interrupt(State& st) {
     return true;
 }
 
+// The non-maskable interrupt, which always gets through.
+inline void nmi(State& st) {
+    st.iff1 = 0;
+    st.halted = 0;
+    st.sp -= 2;
+    st.mem[st.sp] = st.pc & 0xff;
+    st.mem[(st.sp + 1) & 0xffff] = st.pc >> 8;
+    st.r = (st.r & 0x80) | ((st.r + 1) & 0x7f);
+    st.pc = 0x66;
+    st.cycles += 11;
+}
+
 // BlockMode stops after a control transfer. Smc makes a store to translated code
 // stop the run after the instruction, with dirty and dirtyLen set.
 template <bool BlockMode, bool Smc, typename Bus>

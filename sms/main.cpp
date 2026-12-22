@@ -24,16 +24,18 @@ SOFTWARE.
 
 */
 
-// A Sega Master System on the PlayStation. 60 Hz NTSC like the console, so one
-// guest frame per display frame. The VDP's mode-4 screen is composited on the CPU
-// into one 8bpp image, 256x192, the colour index being palette*16 + pixel, and
-// drawn as a single textured rectangle whose CLUT is the VDP's CRAM.
+// A Sega Master System on the PlayStation, one frame of it per 60 Hz frame. The
+// VDP's 512 patterns are kept as a 4bpp texture, in up to four copies for the two
+// flips, and the picture is drawn from them with rectangles: the background, the
+// sprites, then the background tiles that go in front of the sprites. A register
+// written in the middle of the picture splits it there.
 
 #include <stdint.h>
 
 #include "common/hardware/counters.h"
 #include "common/syscalls/syscalls.h"
 #include "game.h"
+#include "psg.hh"
 #include "psyqo/advancedpad.hh"
 #include "psyqo/application.hh"
 #include "psyqo/gpu.hh"
@@ -45,87 +47,242 @@ namespace {
 
 #define s_cpu (*(z80::State*)0x1f800000)
 
-// VRAM: the 8bpp screen (256 texels = 128 columns) and a 256-entry CLUT.
+constexpr uint32_t c_top = 24;  // the 192 lines in the middle of 240
+
+// VRAM: 32 patterns a row, 16 rows, one copy per texture page. Four CLUTs below:
+// the two palettes as the background uses them, and again with colour 0 clear.
 constexpr uint32_t c_texX = 512;
 constexpr uint32_t c_clutX = 512;
 constexpr uint32_t c_clutY = 256;
-// 8bpp texture page, colour-depth bits = 01.
-constexpr uint32_t c_tpage = 0xe1000000 | (c_texX / 64) | (1 << 7) | (1 << 10);
-constexpr uint32_t c_originX = 32;  // 256 centred in 320... W256 is 256 wide, so 0
-constexpr uint32_t c_originY = 24;
+constexpr uint32_t c_clear = 2;
 
-static uint8_t s_screen[192][256];
-static uint16_t s_tex[192][128];  // the same, two pixels to a word
+template <uint32_t N>
+struct Node {
+    uintptr_t head;
+    uint32_t words[N];
+    uint32_t count;
+    size_t getActualFragmentSize() const { return count; }
+};
+constexpr uint32_t c_maxDraws = 700;
+constexpr uint32_t c_maxUploads = 512;
+// The chain of one frame is drawn while the next one is made.
+struct Chain {
+    Node<35> cluts;
+    Node<11> uploads[c_maxUploads];
+    Node<1> flush;
+    Node<12> draws[c_maxDraws];
+};
+Chain s_chains[2];
+Chain* s_chain;
+uint32_t s_drawCount, s_uploadCount, s_dropped;
+uint32_t s_page;  // the texture page the list has selected, or 4
 
-static uint16_t bgr15(uint16_t cram) {
-    // CRAM is --BBGGRR, two bits each; spread to five.
-    const uint32_t r = (cram & 3) * 10, g = ((cram >> 2) & 3) * 10, b = ((cram >> 4) & 3) * 10;
-    const uint16_t v = (r >> 1) | ((g >> 1) << 5) | ((b >> 1) << 10);
-    return v ? v : 0x8000;
+uint32_t* reserve(uint32_t words) {
+    if (s_drawCount == 0 || s_chain->draws[s_drawCount - 1].count + words > 12) {
+        if (s_drawCount == c_maxDraws) {
+            s_dropped++;
+            return nullptr;
+        }
+        s_chain->draws[s_drawCount++].count = 0;
+    }
+    auto& n = s_chain->draws[s_drawCount - 1];
+    uint32_t* const p = n.words + n.count;
+    n.count += words;
+    return p;
 }
 
-static void composite() {
-    const sms::VDP& v = sms::g_vdp;
-    const uint8_t* vram = v.vram;
-    const uint32_t ntBase = (v.reg[2] & 0x0e) << 10;
-    const uint32_t hscroll = v.reg[8];
-    const uint32_t vscroll = v.reg[9];
-    const bool lockTop = v.reg[0] & 0x40;   // top two rows ignore hscroll
-    const bool lockRight = v.reg[0] & 0x80;  // right eight columns ignore vscroll
+uint32_t bgr24(uint32_t cram) {
+    return ((cram & 3) * 0x55) | (((cram >> 2) & 3) * 0x5500) | (((cram >> 4) & 3) * 0x550000);
+}
 
-    for (uint32_t y = 0; y < 192; y++) {
-        uint8_t* out = s_screen[y];
-        for (uint32_t x = 0; x < 256; x++) {
-            const uint32_t sx = (lockTop && y < 16) ? x : (x - hscroll) & 255;
-            const uint32_t sy = (lockRight && x >= 192) ? y : (y + vscroll) % 224;
-            const uint32_t cell = ntBase + (sy >> 3) * 64 + (sx >> 3) * 2;
-            const uint32_t e = vram[cell] | (vram[cell + 1] << 8);
-            uint32_t tx = sx & 7, ty = sy & 7;
-            if (e & 0x200) tx = 7 - tx;
-            if (e & 0x400) ty = 7 - ty;
-            const uint8_t* p = vram + (e & 0x1ff) * 32 + ty * 4;
-            const uint32_t bit = 7 - tx;
-            const uint32_t idx = ((p[0] >> bit) & 1) | (((p[1] >> bit) & 1) << 1) | (((p[2] >> bit) & 1) << 2) |
-                                 (((p[3] >> bit) & 1) << 3);
-            out[x] = ((e >> 11) & 1) * 16 + idx;
-        }
+void rectangle(int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t cram) {
+    uint32_t* const p = reserve(3);
+    if (!p) return;
+    p[0] = 0x60000000 | bgr24(cram);
+    p[1] = ((c_top + y) << 16) | (x & 0xffff);
+    p[2] = (h << 16) | w;
+}
+
+// Which copies of a pattern are up to date, a bit each.
+uint8_t s_have[512];
+uint32_t s_spread[256], s_spreadFlipped[256];
+
+// Makes sure a pattern is in VRAM. The copies are x flip + 2 * y flip.
+bool need(uint32_t pattern, uint32_t copy) {
+    if ((s_have[pattern] >> copy) & 1) return true;
+    if (s_uploadCount == c_maxUploads) return false;
+    s_have[pattern] |= 1 << copy;
+    uint32_t* w = s_chain->uploads[s_uploadCount++].words;
+    w[0] = 0xa0000000;
+    w[1] = ((pattern >> 5) << 19) | (c_texX + copy * 64 + (pattern & 31) * 2);
+    w[2] = (8 << 16) | 2;
+    w += 3;
+    const uint32_t* const t = (copy & 1) ? s_spreadFlipped : s_spread;
+    const uint8_t* p = sms::g_vdp.vram + pattern * 32;
+    int32_t step = 4;
+    if (copy & 2) p += 28, step = -4;
+    for (uint32_t i = 0; i < 8; i++, p += step) {
+        *w++ = t[p[0]] | (t[p[1]] << 1) | (t[p[2]] << 2) | (t[p[3]] << 3);
     }
+    return true;
+}
 
-    // Sprites: CRAM 16..31, colour 0 transparent, 8x8 or 8x16, from reg6's base.
-    const uint32_t sat = (v.reg[5] & 0x7e) << 7;
-    const uint32_t sprBase = (v.reg[6] & 4) << 11;
-    const bool tall = v.reg[1] & 2;
-    const uint32_t h = tall ? 16 : 8;
-    const bool shift = v.reg[0] & 8;  // sprites shifted left eight pixels
-    for (uint32_t i = 0; i < 64; i++) {
-        uint32_t sy = vram[sat + i];
-        if (sy == 0xd0) break;
-        sy = (sy + 1) & 0xff;
-        int32_t sx = vram[sat + 128 + i * 2];
-        uint32_t tile = vram[sat + 128 + i * 2 + 1];
-        if (shift) sx -= 8;
-        if (tall) tile &= 0xfe;
-        for (uint32_t r = 0; r < h; r++) {
-            const int32_t py = (int32_t)sy + (int32_t)r;
-            if (py < 0 || py >= 192) continue;
-            const uint8_t* p = vram + tile * 32 + r * 4;
-            uint8_t* out = s_screen[py];
-            for (uint32_t c = 0; c < 8; c++) {
-                const int32_t px = sx + (int32_t)c;
-                if (px < 0 || px >= 256) continue;
-                const uint32_t bit = 7 - c;
-                const uint32_t idx = ((p[0] >> bit) & 1) | (((p[1] >> bit) & 1) << 1) | (((p[2] >> bit) & 1) << 2) |
-                                     (((p[3] >> bit) & 1) << 3);
-                if (idx) out[px] = 16 + idx;
+// Lines [v, v + h) of a pattern.
+void tile(int32_t x, int32_t y, uint32_t pattern, uint32_t copy, uint32_t clut, uint32_t v, uint32_t h) {
+    if (!need(pattern, copy)) return;
+    if (s_page != copy) {
+        uint32_t* const p = reserve(1);
+        if (!p) return;
+        *p = 0xe1000400 | (c_texX / 64 + copy);
+        s_page = copy;
+    }
+    uint32_t* const p = reserve(4);
+    if (!p) return;
+    p[0] = 0x65808080;
+    p[1] = ((c_top + y) << 16) | (x & 0xffff);
+    p[2] = (((c_clutY + clut) << 6 | (c_clutX >> 4)) << 16) | (((pattern >> 5) * 8 + v) << 8) | ((pattern & 31) * 8);
+    p[3] = (h << 16) | 8;
+}
+
+// Lines [from, to) of the background, or only of the tiles in front of the
+// sprites. Those were seen the first time.
+bool s_front;
+void background(const sms::Span& s, uint32_t from, uint32_t to, bool front) {
+    const sms::VDP& v = sms::g_vdp;
+    const uint16_t* const names = reinterpret_cast<const uint16_t*>(v.vram + ((s.names & 0x0e) << 10));
+    for (uint32_t y = from; y < to;) {
+        // The two top rows can be kept from scrolling sideways, and the eight
+        // columns on the right from scrolling up.
+        const uint32_t scrollX = (s.mode & 0x40) && y < 16 ? 0 : s.scrollX;
+        uint32_t sy = y + v.scrollY;
+        while (sy >= 224) sy -= 224;
+        uint32_t h = 8 - (sy & 7);
+        if (h > to - y) h = to - y;
+        if (y < 16 && h > 16 - y) h = 16 - y;
+        const uint32_t columns = (s.mode & 0x80) ? 24 : 32;
+        const uint32_t first = (32 - (scrollX >> 3)) & 31, fine = scrollX & 7;
+        auto cell = [&](uint32_t e, int32_t x, uint32_t line, uint32_t ty, uint32_t height) {
+            if (e & 0x1000) s_front = true;
+            if (front && !(e & 0x1000)) return;
+            tile(x, line, e & 0x1ff, (e >> 9) & 3, ((e >> 11) & 1) + (front ? c_clear : 0), ty, height);
+        };
+        const uint16_t* row = names + (sy >> 3) * 32;
+        // The column that comes in on the left when scrolled by part of a tile.
+        if (fine) cell(row[(first - 1) & 31], (int32_t)fine - 8, y, sy & 7, h);
+        for (uint32_t c = 0; c < columns; c++) {
+            cell(row[(first + c) & 31], c * 8 + fine, y, sy & 7, h);
+        }
+        for (uint32_t c = columns; c < 32; c++) {
+            for (uint32_t ly = y; ly < y + h;) {
+                uint32_t lh = 8 - (ly & 7);
+                if (lh > y + h - ly) lh = y + h - ly;
+                cell(names[(ly >> 3) * 32 + ((first + c) & 31)], c * 8 + fine, ly, ly & 7, lh);
+                ly += lh;
             }
         }
+        y += h;
     }
+}
 
-    for (uint32_t y = 0; y < 192; y++) {
-        const uint8_t* in = s_screen[y];
-        uint16_t* w = s_tex[y];
-        for (uint32_t x = 0; x < 256; x += 2) w[x >> 1] = in[x] | (in[x + 1] << 8);
+void sprites() {
+    const sms::VDP& v = sms::g_vdp;
+    const uint8_t* const table = v.vram + ((v.reg[5] & 0x7e) << 7);
+    const uint32_t bank = (v.reg[6] & 4) << 6;
+    const bool tall = v.reg[1] & 2;
+    const uint32_t height = tall ? 16 : 8;
+    const int32_t left = (v.reg[0] & 8) ? -8 : 0;
+    // Eight to a line, the first ones in the table, and those go on top.
+    uint8_t onLine[192] = {};
+    struct Piece {
+        int16_t x, y;
+        uint16_t pattern;
+        uint8_t v, h;
+    };
+    static Piece s_pieces[256];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < 64; i++) {
+        if (table[i] == 0xd0) break;
+        int32_t y = table[i] + 1;
+        if (y > 0xf0) y -= 256;
+        const int32_t x = table[128 + i * 2] + left;
+        uint32_t pattern = table[129 + i * 2] | bank;
+        if (tall) pattern &= ~1;
+        int32_t from = -1;
+        for (int32_t l = 0; l <= (int32_t)height; l++) {
+            const int32_t line = y + l;
+            const bool shown = l < (int32_t)height && line >= 0 && line < 192 && onLine[line]++ < 8;
+            // A piece ends with its pattern too.
+            if (from >= 0 && (!shown || l == 8)) {
+                if (n < 256) {
+                    s_pieces[n++] = {(int16_t)x, (int16_t)(y + from), (uint16_t)(pattern + (from >> 3)),
+                                     (uint8_t)(from & 7), (uint8_t)(l - from)};
+                }
+                from = -1;
+            }
+            if (shown && from < 0) from = l;
+        }
     }
+    while (n--) {
+        const Piece& p = s_pieces[n];
+        tile(p.x, p.y, p.pattern, 0, 1 + c_clear, p.v, p.h);
+    }
+}
+
+void draw() {
+    sms::VDP& v = sms::g_vdp;
+    for (uint32_t i = 0; i < 512; i++) {
+        if (v.patternChanged[i]) v.patternChanged[i] = s_have[i] = 0;
+    }
+    s_drawCount = s_uploadCount = 0;
+    s_page = 4;
+    s_front = false;
+    auto spans = [&](auto&& f) {
+        for (uint32_t i = 0; i < sms::g_spanCount; i++) {
+            f(sms::g_spans[i], sms::g_spans[i].line, i + 1 < sms::g_spanCount ? sms::g_spans[i + 1].line : 192);
+        }
+    };
+    spans([&](const sms::Span& s, uint32_t from, uint32_t to) {
+        if (s.control & 0x40) background(s, from, to, false);
+    });
+    sprites();
+    if (s_front) {
+        spans([&](const sms::Span& s, uint32_t from, uint32_t to) {
+            if (s.control & 0x40) background(s, from, to, true);
+        });
+    }
+    // The border, over anything that stuck out, and what is blanked.
+    spans([&](const sms::Span& s, uint32_t from, uint32_t to) {
+        const uint32_t backdrop = v.cram[16 + (s.backdrop & 15)];
+        if (!(s.control & 0x40)) {
+            rectangle(0, from, 256, to - from, backdrop);
+        } else if (s.mode & 0x20) {
+            rectangle(0, from, 8, to - from, backdrop);
+        }
+    });
+    const uint32_t backdrop = v.cram[16 + (v.reg[7] & 15)];
+    rectangle(0, -(int32_t)c_top, 256, c_top, backdrop);
+    rectangle(0, 192, 256, 240 - 192 - c_top, backdrop);
+}
+
+void send(psyqo::GPU& gpu) {
+    sms::VDP& v = sms::g_vdp;
+    if (v.cramChanged) {
+        v.cramChanged = false;
+        uint32_t* const w = s_chain->cluts.words;
+        w[0] = 0xa0000000;
+        w[1] = (c_clutY << 16) | c_clutX;
+        w[2] = (4 << 16) | 16;
+        uint16_t* p = reinterpret_cast<uint16_t*>(w + 3);
+        for (uint32_t i = 0; i < 64; i++) {
+            const uint32_t c = bgr24(v.cram[i & 31]);
+            p[i] = 0x8000 | ((c >> 3) & 0x1f) | ((c >> 6) & 0x3e0) | ((c >> 9) & 0x7c00);
+        }
+        p[32] = p[48] = 0;
+        gpu.chain(s_chain->cluts);
+    }
+    for (uint32_t i = 0; i < s_uploadCount; i++) gpu.chain(s_chain->uploads[i]);
+    gpu.chain(s_chain->flush);
+    for (uint32_t i = 0; i < s_drawCount; i++) gpu.chain(s_chain->draws[i]);
 }
 
 class SMSApp final : public psyqo::Application {
@@ -154,69 +311,84 @@ void SMSApp::prepare() {
 
 void SMSApp::createScene() { pushScene(&g_scene); }
 
-struct Node {
-    uintptr_t head;
-    uint32_t words[12];
-    uint32_t count;
-    size_t getActualFragmentSize() const { return count; }
-};
-static Node s_draw;
-
 void SMSScene::start(StartReason) {
+    for (uint32_t b = 0; b < 256; b++) {
+        for (uint32_t k = 0; k < 8; k++) {
+            if (!(b & (0x80 >> k))) continue;
+            s_spread[b] |= 1u << (k * 4);
+            s_spreadFlipped[b] |= 1u << (28 - k * 4);
+        }
+    }
+    for (Chain& c : s_chains) {
+        c.cluts.count = 35;
+        for (auto& u : c.uploads) u.count = 11;
+        c.flush.count = 1;
+        c.flush.words[0] = 0x01000000;
+    }
     z80::initTables();
     sms::init(&s_cpu, z80jit::run, c_rom, c_rom_len);
     z80jit::init(s_cpu);
-    ramsyscall_printf("SMS: loaded %u-byte rom, pc=%04x\n", c_rom_len, s_cpu.pc);
+    for (uint32_t page = 0; page < 256; page++) {
+        if (page < 0xc0 || page >= 0xe0) z80jit::setSlowPage(s_cpu, page, true);
+    }
+    psg::start();
 }
+
+#ifdef SMS_STATS
+struct {
+    uint32_t cpu, worst, draw, time, frames, uploads;
+} s_stats;
+#endif
 
 void SMSScene::frame() {
     using B = psyqo::AdvancedPad::Button;
-    const auto p = psyqo::AdvancedPad::Pad::Pad1a;
-    auto down = [&](B b) { return g_pad.isButtonPressed(p, b); };
-    // SMS port, active low: bit0 up,1 down,2 left,3 right,4 TL(button1),5 TR(button2).
-    uint8_t j = 0xff;
-    auto clr = [&](uint32_t bit, bool on) { if (on) j &= ~(1 << bit); };
-    clr(0, down(B::Up));
-    clr(1, down(B::Down));
-    clr(2, down(B::Left));
-    clr(3, down(B::Right));
-    clr(4, down(B::Cross) || down(B::Circle));
-    clr(5, down(B::Square) || down(B::Triangle) || down(B::Start));
-    sms::g_port1 = j;
+    auto down = [](B b) { return g_pad.isButtonPressed(psyqo::AdvancedPad::Pad::Pad1a, b); };
+    uint32_t port = 0;
+    if (down(B::Up)) port |= 1;
+    if (down(B::Down)) port |= 2;
+    if (down(B::Left)) port |= 4;
+    if (down(B::Right)) port |= 8;
+    if (down(B::Cross)) port |= 16;
+    if (down(B::Circle)) port |= 32;
+    sms::g_port1 = ~port;
+    static bool s_start;
+    if (down(B::Start) && !s_start) sms::pause();
+    s_start = down(B::Start);
 
+    s_chain = &s_chains[sms::g_frame & 1];
+#ifdef SMS_STATS
+    const uint16_t t0 = COUNTERS[1].value;
     sms::runFrame();
-    composite();
-
-    psyqo::Rect texRect;
-    texRect.pos = {{.x = (int16_t)c_texX, .y = 0}};
-    texRect.size = {{.w = 128, .h = 192}};
-    gpu().uploadToVRAM(&s_tex[0][0], texRect);
-
-    static uint16_t clut[256];
-    for (uint32_t i = 0; i < 32; i++) clut[i] = bgr15(sms::g_vdp.cram[i]);
-    psyqo::Rect clutRect;
-    clutRect.pos = {{.x = (int16_t)c_clutX, .y = (int16_t)c_clutY}};
-    clutRect.size = {{.w = 256, .h = 1}};
-    gpu().uploadToVRAM(clut, clutRect);
-
-    // One 8bpp textured rectangle for the whole screen.
-    s_draw.count = 0;
-    uint32_t* w = s_draw.words;
-    *w++ = 0x01000000;    // flush texture cache
-    *w++ = c_tpage;
-    *w++ = 0x65808080;    // textured rect, raw
-    *w++ = (c_originY << 16) | c_originX;
-    *w++ = (((c_clutY << 6) | (c_clutX >> 4)) << 16) | (0 << 8) | 0;
-    *w++ = (192 << 16) | 256;
-    s_draw.count = 6;
-    gpu().chain(s_draw);
-
-    static uint32_t s_dbg;
-    if ((s_dbg++ % 120) == 0) {
-        const sms::VDP& v = sms::g_vdp;
-        ramsyscall_printf("SMS f=%u pc=%04x reg1=%02x nt=%02x cram0=%03x cram1=%03x cram17=%03x\n", sms::g_frame,
-                          s_cpu.pc, v.reg[1], v.reg[2], v.cram[0], v.cram[1], v.cram[17]);
+    psg::frame();
+    const uint16_t t1 = COUNTERS[1].value;
+    draw();
+    send(gpu());
+    const uint16_t t2 = COUNTERS[1].value;
+    static uint16_t s_last;
+    const uint32_t cpu = (uint16_t)(t1 - t0);
+    s_stats.cpu += cpu;
+    if (cpu > s_stats.worst) s_stats.worst = cpu;
+    s_stats.draw += (uint16_t)(t2 - t1);
+    s_stats.time += (uint16_t)(t0 - s_last);
+    s_last = t0;
+    s_stats.uploads += s_uploadCount;
+    if (++s_stats.frames == 300) {
+        const auto& j = z80jit::stats();
+        ramsyscall_printf(
+            "SMS frame %u: 300 frames in %u ms; us per frame: cpu %u (worst %u), picture %u; uploads %u, draws %u "
+            "dropped %u spans %u; jit compiled %u flushes %u interp cycles %u, compiling %u ms, %u slow exits, %u "
+            "invalidations in %u ms\n",
+            sms::g_frame, s_stats.time * 100 / 1573, s_stats.cpu * 636 / 3000, s_stats.worst * 636 / 10,
+            s_stats.draw * 636 / 3000, s_stats.uploads, s_drawCount, s_dropped, sms::g_spanCount, j.compiled, j.flushes,
+            j.interpCycles, j.compileTicks * 10 / 157, j.exitsSlow, j.invalidations, j.killTicks * 10 / 157);
+        s_stats = {};
     }
+#else
+    sms::runFrame();
+    psg::frame();
+    draw();
+    send(gpu());
+#endif
 }
 
 }  // namespace

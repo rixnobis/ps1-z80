@@ -6,7 +6,7 @@ Z80 = ../z80/z80.hh ../z80/z80.cpp ../bench/testbus.hh
 # The recompiler needs 32-bit pointers, and no 32-bit libstdc++.
 CC32 = gcc -m32 -no-pie -nostdinc++ -x c++
 
-all: $(OUT)/interp $(OUT)/tstates $(OUT)/jit $(OUT)/zx
+all: $(OUT)/interp $(OUT)/tstates $(OUT)/jit $(OUT)/zx $(OUT)/sms
 
 $(OUT)/interp: interp.cpp $(Z80)
 	@mkdir -p $(OUT)
@@ -20,6 +20,9 @@ $(OUT)/jit: jit.cpp mips.hh ../z80/z80jit.cpp ../z80/z80jit.hh $(Z80)
 $(OUT)/zx: zx.cpp ../spectrum/spectrum.cpp ../spectrum/spectrum.hh $(Z80)
 	@mkdir -p $(OUT)
 	$(CXX) $(CXXFLAGS) -I../z80 -o $@ zx.cpp ../spectrum/spectrum.cpp ../z80/z80.cpp
+$(OUT)/sms: sms.cpp ../sms/sms.cpp ../sms/sms.hh ../sms/psg.hh $(Z80)
+	@mkdir -p $(OUT)
+	$(CXX) $(CXXFLAGS) -I../z80 -o $@ sms.cpp ../sms/sms.cpp ../z80/z80.cpp
 
 check: all
 	$(OUT)/tstates ../tests/tstates.txt

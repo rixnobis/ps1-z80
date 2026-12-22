@@ -32,38 +32,44 @@ SOFTWARE.
 
 // A Sega Master System: a Z80, a VDP in mode 4, the SN76489 PSG and two
 // controller ports. The memory is a 48K ROM in the three 16K slots, 8K of RAM
-// mirrored into the top, and the Sega mapper registers at the very top. The FM
-// chip, the light phaser and the second mapper styles are not modelled.
+// mirrored into the top. Bank switching, sprite zoom, sprite collision, the FM
+// chip and the light phaser are not modelled. Neither is reading at e000 what was
+// written at c000, only the other way round.
 
 namespace sms {
 
 constexpr uint32_t c_clock = 3579545;   // NTSC Z80 clock
-constexpr uint32_t c_lineCycles = 228;  // 3579545 / 60 / 262, rounded
+constexpr uint32_t c_lineCycles = 228;
 constexpr uint32_t c_lines = 262;       // NTSC
 constexpr uint32_t c_activeLines = 192;
 constexpr uint32_t c_frameCycles = c_lineCycles * c_lines;
 
-// A VDP register write, as the line it happened on. The renderer uses these for
-// raster splits (a status bar locked while the field scrolls).
-struct RegWrite {
+// The VDP as the picture sees it, from a line on. A new one starts wherever a
+// register that matters to the picture changes.
+struct Span {
     uint16_t line;
-    uint8_t reg;
-    uint8_t value;
+    uint8_t mode;     // register 0
+    uint8_t control;  // register 1
+    uint8_t names;    // register 2
+    uint8_t backdrop; // register 7
+    uint8_t scrollX;  // register 8
 };
-constexpr uint32_t c_maxRegWrites = 512;
+constexpr uint32_t c_maxSpans = 193;
 
 struct VDP {
-    uint8_t vram[0x4000];
-    uint16_t cram[32];  // 6-bit BGR, one per colour
+    uint8_t vram[0x4000] __attribute__((aligned(4)));
+    uint8_t cram[32];       // --BBGGRR
     uint8_t reg[16];
     uint16_t addr;
     uint8_t code;
     uint8_t readBuffer;
-    uint8_t status;
-    bool latched;      // the control port is mid pair
-    uint8_t lineLeft;  // the line-interrupt counter
+    bool latched;           // the control port is mid pair
+    uint8_t lineLeft;       // the line interrupt counter
     bool frameIrq;
     bool lineIrq;
+    uint8_t scrollY;        // register 9, which only counts from the next frame
+    bool cramChanged;
+    uint8_t patternChanged[512];
 };
 
 struct Bus {
@@ -78,16 +84,20 @@ typedef z80::Stop (*Core)(z80::State& st, uint32_t budget);
 extern uint8_t g_mem[65540];
 extern z80::State* g_cpu;
 extern VDP g_vdp;
-extern RegWrite g_regWrites[c_maxRegWrites];
-extern uint32_t g_regWriteCount;
+extern Span g_spans[c_maxSpans];
+extern uint32_t g_spanCount;
 extern uint8_t g_port1;  // controller port A, active-low (U D L R TL TR ..)
 extern uint8_t g_port2;  // controller port B
 extern uint32_t g_frame;
 
 z80::Stop interpCore(z80::State& st, uint32_t budget);
 
-// Loads a .sms image (<= 48K). The state can live in the scratchpad.
+// A .sms image of up to 48K. The state can live in the scratchpad. The recompiler
+// has to be told that pages 00 to bf and e0 to ff are slow, since their stores are
+// not plain ones.
 void init(z80::State* cpu, Core core, const uint8_t* rom, uint32_t romSize);
 void runFrame();
+// The button on the console.
+void pause();
 
 }  // namespace sms

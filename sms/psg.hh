@@ -25,11 +25,17 @@ SOFTWARE.
 */
 
 #pragma once
+
 #include <stdint.h>
-// The SN76489 PSG. Writes are recorded per frame; sound.cpp turns them into SPU
-// voices. Stubbed to no-ops until the sound step.
+
+// The SN76489, on four SPU voices. The tones play a square wave and the noise a
+// shift register's output, both looping from sound RAM. What a frame wrote is
+// applied at its end, so samples played through the volume registers are lost.
+
 namespace psg {
+
 void start();
-void write(uint8_t value, uint32_t cycleInFrame);
+void write(uint8_t value);
 void frame();
+
 }  // namespace psg
