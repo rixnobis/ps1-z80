@@ -37,8 +37,48 @@ struct TestBus {
         return false;
     }
     static inline uint32_t in(z80::State&, uint32_t port, uint32_t) { return (port & 1) ? 0xff : 0xbf; }
-    static bool out(z80::State& st, uint32_t port, uint32_t v, uint32_t cyc);
+    static bool out(z80::State&, uint32_t port, uint32_t v, uint32_t) {
+        if ((port & 0xff) == 1) print(v);
+        return false;
+    }
+    static void print(uint32_t v);
 };
+
+inline uint32_t g_testFailures;
+inline bool g_testPassed;
+void testLine(const char* line);
+
+// Collects a line at a time. 23 is TAB, followed by two bytes. The test ends
+// with "Result: all tests passed." or a count.
+inline void TestBus::print(uint32_t v) {
+    static char line[80];
+    static unsigned n = 0, skip = 0;
+    if (skip) {
+        skip--;
+        return;
+    }
+    if (v == 23) {
+        skip = 2;
+        v = ' ';
+    }
+    if (v != 13) {
+        if (n < sizeof(line) - 1 && v >= 32 && v < 127) line[n++] = v;
+        return;
+    }
+    line[n] = 0;
+    auto endsWith = [&](const char* s, unsigned len) {
+        if (n < len) return false;
+        for (unsigned i = 0; i < len; i++) {
+            if (line[n - len + i] != s[i]) return false;
+        }
+        return true;
+    };
+    const bool ok = endsWith(" OK", 3);
+    if (endsWith("FAILED", 6)) g_testFailures++;
+    if (endsWith("all tests passed.", 17)) g_testPassed = true;
+    if (n && !ok) testLine(line);
+    n = 0;
+}
 
 // Resets st and installs the stubs and the test image. The test returns to 0,
 // which holds a HALT.

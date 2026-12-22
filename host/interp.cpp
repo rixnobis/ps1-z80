@@ -35,23 +35,7 @@ SOFTWARE.
 static uint8_t s_mem[65536];
 static z80::State s_st;
 
-bool TestBus::out(z80::State&, uint32_t port, uint32_t v, uint32_t) {
-    if ((port & 0xff) != 1) return false;
-    static int skip = 0;
-    if (skip) {
-        skip--;
-        return false;
-    }
-    if (v == 23) {
-        skip = 2;
-        putchar(' ');
-    } else if (v == 13) {
-        putchar('\n');
-    } else if (v >= 32 && v < 127) {
-        putchar(v);
-    }
-    return false;
-}
+void testLine(const char* line) { puts(line); }
 
 int main(int argc, char** argv) {
     static uint8_t image[65536];
@@ -68,5 +52,5 @@ int main(int argc, char** argv) {
         total += s_st.cycles - c0;
     }
     printf("T-states: %llu\n", total);
-    return 0;
+    return g_testPassed && !g_testFailures ? 0 : 1;
 }

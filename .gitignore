@@ -4,6 +4,6 @@
 *.map
 *.ps-exe
 host/out/
-game/*.bin
+game/game.lst
 game/*.h
 bench/gen/
