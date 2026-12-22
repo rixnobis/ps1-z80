@@ -70,7 +70,15 @@ void init(z80::State* cpu, Core core, const uint8_t* rom) {
     uint8_t* p = (uint8_t*)cpu;
     for (uint32_t i = 0; i < sizeof(*cpu); i++) p[i] = 0;
     for (uint32_t i = 0; i < 65540; i++) g_mem[i] = 0;
-    for (uint32_t i = 0; i < 16384; i++) g_mem[i] = rom[i];
+    if (rom) {
+        for (uint32_t i = 0; i < 16384; i++) g_mem[i] = rom[i];
+    } else {
+        // Any call returns. 0000: DI; HALT, for a program that ends or resets.
+        // 0038: EI; RET.
+        for (uint32_t i = 0; i < 16384; i++) g_mem[i] = 0xc9;
+        g_mem[0] = 0xf3, g_mem[1] = 0x76;
+        g_mem[0x38] = 0xfb, g_mem[0x39] = 0xc9;
+    }
     // The recompiler reads a pair at ffff as two adjacent bytes.
     g_mem[0x10000] = g_mem[0];
     for (uint32_t r = 0; r < 8; r++) g_keys[r] = 0x1f;
@@ -101,6 +109,112 @@ bool loadSna(const uint8_t* s, uint32_t size) {
     c.sp += 2;
     c.halted = 0;
     return true;
+}
+
+namespace {
+
+// The blocks of a tape image, one after the other.
+struct Tape {
+    const uint8_t* p;
+    const uint8_t* end;
+    const uint8_t* data = nullptr;  // past the flag byte
+    uint32_t size = 0;              // without flag and checksum
+    bool next(uint8_t flag) {
+        if (end - p < 2) return false;
+        const uint32_t n = p[0] | (p[1] << 8);
+        p += 2;
+        if (n < 2 || n > (uint32_t)(end - p) || p[0] != flag) return false;
+        uint8_t sum = 0;
+        for (uint32_t i = 0; i < n; i++) sum ^= p[i];
+        if (sum) return false;
+        data = p + 1;
+        size = n - 2;
+        p += n;
+        return true;
+    }
+    // A header of the given type and its data. Returns the header.
+    const uint8_t* file(uint8_t type) {
+        if (!next(0) || size != 17 || data[0] != type) return nullptr;
+        const uint8_t* const h = data;
+        const uint32_t len = h[11] | (h[12] << 8);
+        return next(0xff) && size == len ? h : nullptr;
+    }
+};
+
+enum Token : uint8_t {
+    T_SCREEN = 0xaa,
+    T_CODE = 0xaf,
+    T_USR = 0xc0,
+    T_LOAD = 0xef,
+    T_POKE = 0xf4,
+    T_RANDOMIZE = 0xf9,
+    T_CLEAR = 0xfd,
+    T_NUMBER = 0x0e,
+};
+
+}  // namespace
+
+bool loadTap(const uint8_t* tap, uint32_t size) {
+    Tape tape{tap, tap + size};
+    if (!tape.file(0)) return false;
+    const uint8_t* const basic = tape.data;
+    const uint32_t basicSize = tape.size;
+    z80::State& c = *g_cpu;
+    uint32_t clear = 0xff57;  // where a 48K machine starts out
+    uint32_t line = 0;
+    while (line + 4 <= basicSize) {
+        const uint8_t* s = basic + line + 4;
+        line += 4 + (basic[line + 2] | (basic[line + 3] << 8));
+        const uint8_t* const e = basic + (line < basicSize ? line : basicSize);
+        while (s < e) {
+            // One statement: the keyword, what it applies to, and its numbers.
+            uint8_t word = 0, kind = 0;
+            uint32_t num[2] = {0, 0}, nums = 0;
+            bool quoted = false;
+            for (; s < e && *s != 0x0d && (quoted || *s != ':'); s++) {
+                if (*s == '"') quoted = !quoted;
+                if (quoted) continue;
+                if (*s == T_NUMBER) {
+                    // Only the integer form: 0, sign, low, high, 0.
+                    if (e - s < 6 || s[1] || s[2]) return false;
+                    if (nums < 2) num[nums++] = s[3] | (s[4] << 8);
+                    s += 5;
+                } else if (*s >= 0xa5) {
+                    if (!word) {
+                        word = *s;
+                    } else {
+                        kind = *s;
+                    }
+                }
+            }
+            s++;
+            if (word == T_CLEAR && nums) {
+                clear = num[0];
+            } else if (word == T_POKE && nums == 2) {
+                if (num[0] >= 0x4000) g_mem[num[0]] = num[1];
+            } else if (word == T_LOAD) {
+                const uint8_t* const h = tape.file(3);
+                if (!h || (kind != T_CODE && kind != T_SCREEN)) return false;
+                const uint32_t to = kind == T_SCREEN ? 0x4000 : nums ? num[0] : (h[13] | (h[14] << 8));
+                for (uint32_t i = 0; i < tape.size; i++) {
+                    const uint32_t a = to + i;
+                    if (a >= 0x4000 && a < 0x10000) g_mem[a] = tape.data[i];
+                }
+            } else if (word == T_RANDOMIZE && kind == T_USR && nums) {
+                c.pc = c.bc = num[0];
+                c.sp = clear - 5;  // and a return address of 0
+                c.iy = 0x5c3a;     // the system variables
+                c.hl2 = 0x2758;
+                c.i = 0x3f;
+                c.im = 1;
+                c.iff1 = c.iff2 = 1;
+                c.halted = 0;
+                g_ula = g_ulaStart = 0;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void runFrame() {

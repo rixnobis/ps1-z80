@@ -73,10 +73,16 @@ extern uint8_t g_keys[8];   // rows from CAPS-V to B-SPACE, 0 for a held key
 extern uint8_t g_joystick;  // Kempston: right, left, down, up, fire
 extern uint32_t g_frame;
 
-// The state can live in the scratchpad, so the caller provides it.
-void init(z80::State* cpu, Core core, const uint8_t* rom);
+// The state can live in the scratchpad, so the caller provides it. Without a ROM
+// every call into the first 16K just returns, which is enough for a game that
+// brings its own interrupt handler, keyboard routine and font.
+void init(z80::State* cpu, Core core, const uint8_t* rom = nullptr);
 // A 48K SNA snapshot. Returns false if it is not one.
 bool loadSna(const uint8_t* sna, uint32_t size);
+// A tape image whose BASIC loader is the usual CLEAR, LOAD "" CODE or SCREEN$, and
+// RANDOMIZE USR. The loader is carried out here, not by the ROM. Returns false on
+// a tape that needs more than that.
+bool loadTap(const uint8_t* tap, uint32_t size);
 void runFrame();
 
 inline uint32_t pixelAddress(uint32_t y) { return 0x4000 | ((y & 0xc0) << 5) | ((y & 7) << 8) | ((y & 0x38) << 2); }
