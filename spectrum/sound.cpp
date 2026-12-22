@@ -35,7 +35,8 @@ namespace zxsound {
 
 uint32_t g_underruns;
 
-static constexpr uint32_t c_groupBytes = 64;
+static constexpr uint32_t c_groupBytes = 128;
+static constexpr uint32_t c_blocksPerGroup = c_groupBytes / 16;
 static constexpr uint32_t c_spuAddress = 0x2000;
 static uint8_t s_group[c_groupBytes] __attribute__((aligned(4)));
 static uint32_t s_fill;     // samples in s_group
@@ -64,11 +65,14 @@ static void clearGroup() {
 
 static void flush() {
     const uint32_t g = (s_queued / c_groupSamples) % c_ringGroups;
-    for (uint32_t b = 0; b < 4; b++) {
+    for (uint32_t b = 0; b < c_blocksPerGroup; b++) {
         s_group[b * 16] = 1;  // no filter, half scale
-        s_group[b * 16 + 1] = g == 0 && b == 0 ? 4 : g == c_ringGroups - 1 && b == 3 ? 3 : 2;
+        s_group[b * 16 + 1] =
+            g == 0 && b == 0 ? 4 : g == c_ringGroups - 1 && b == c_blocksPerGroup - 1 ? 3 : 2;
     }
-    psyqo::SPU::dmaWrite(c_spuAddress + g * c_groupBytes, s_group, c_groupBytes, c_groupBytes);
+    // Block size 0 lets the SPU pick the largest valid one; the group is bigger
+    // than the maximum DMA block, so one call still sends it in a couple blocks.
+    psyqo::SPU::dmaWrite(c_spuAddress + g * c_groupBytes, s_group, c_groupBytes, 0);
     s_queued += c_groupSamples;
     clearGroup();
 }

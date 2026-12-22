@@ -34,8 +34,8 @@ SOFTWARE.
 
 namespace zxsound {
 
-constexpr uint32_t c_groupSamples = 112;  // four ADPCM blocks, one DMA block
-constexpr uint32_t c_ringGroups = 32;
+constexpr uint32_t c_groupSamples = 224;  // eight ADPCM blocks, one DMA block
+constexpr uint32_t c_ringGroups = 16;
 
 void start();
 // SPU samples since start().
