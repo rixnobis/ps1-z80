@@ -2,12 +2,13 @@
 
 A Z80 on the PlayStation, built on [nugget](https://github.com/pcsx-redux/nugget) and PSYQo: an interpreter, and a
 recompiler that translates Z80 code to MIPS as it runs. T-states are exact on both. On top of the cores there is a
-ZX Spectrum 48K that plays a real game with a pad, picture and beeper on a console.
+ZX Spectrum 48K and a Sega Master System, each playing a real game with a pad, picture and sound on a console.
 
 - `z80/`: the two cores. `z80.hh` is the interpreter, `z80jit.cpp` the recompiler.
 - `bench/`: a PlayStation program that checks and times them.
 - `game/`: a synthetic game frame in Z80 assembly (tile map, masked sprites, entities, collisions, blit), used as a
   workload. It assembles with sjasmplus.
+- `sms/`: a Sega Master System. `sms.{hh,cpp}` is the machine (VDP mode 4, PSG, controller ports), `smsjit.cpp` puts the recompiler on its bus, `psg.{hh,cpp}` is the sound, `main.cpp` the PlayStation program. `host/sms` draws its screen on a PC.
 - `spectrum/`: a ZX Spectrum 48K. `spectrum.{hh,cpp}` is the machine (ULA port, Kempston, a ROM-free tape loader),
   `zxjit.cpp` puts the recompiler on its bus, `sound.{hh,cpp}` turns the beeper into an SPU voice, and `main.cpp` is
   the PlayStation program: picture, border, sound and pad.
@@ -49,3 +50,26 @@ and checks its SHA-256; it is not kept in this tree. To play a different game, p
 whose loader is the usual `CLEAR` / `LOAD ""CODE` / `RANDOMIZE USR` and which does not depend on the ROM.
 
 Not modelled: contended memory, the floating bus, the 128K banks and AY chip, tape audio.
+
+## The Master System
+
+```
+make -C ps1-z80/sms
+```
+
+`sms.ps-exe` runs a 48K Master System at 60 Hz, one guest frame per display frame.
+The VDP's mode-4 screen is drawn from a 4bpp texture of its 512 patterns, kept in
+up to four flip copies and re-uploaded only where VRAM changed; a register written
+mid-screen splits the picture there, so raster palette tricks (the sunset sky)
+come out right. CRAM is the CLUT. Sprites and the in-front background tiles draw
+over it. The SN76489 plays on four looping SPU voices (three squares and the noise
+shift register). The pad is a standard controller on port 1; the console PAUSE
+button is mapped to Start.
+
+The game is [Scorched](https://github.com/haroldo-ok/scorched-sms) by Haroldo de
+Oliveira Pinheiro, an artillery game under the MIT licence, 48K with no bank
+switching. The build fetches it and checks its SHA-256; it is not kept in this
+tree. Another 48K no-mapper .sms can be dropped in by pointing the Makefile at it.
+
+Not modelled: bank switching, sprite zoom, sprite collision, the FM chip, the
+light phaser.
