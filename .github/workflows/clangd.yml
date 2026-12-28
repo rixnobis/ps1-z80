@@ -1,0 +1,24 @@
+name: clangd
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  clangd:
+    uses: pcsx-redux/.github/.github/workflows/clangd.yml@ea7cba985619df65124ee88fbfb2695c6a4136a6
+    with:
+      mips: true
+      packages: libc6-dev-i386 xxd
+      prepare: |
+        make -C bench gen/images.h
+        make -C spectrum game.h
+        make -C sms game.h

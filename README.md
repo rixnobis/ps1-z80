@@ -32,6 +32,11 @@ dependence of SCF and CCF on the previous instruction, which only show in the un
 On a SCPH-1001 the recompiler runs the z80test documented-flags suite at 17 MHz and a game-shaped frame at 27 MHz; the
 interpreter, 3.4 and 5 MHz. The Z80 in a Spectrum is 3.5 MHz.
 
+clangd works without setting anything up: `compile_flags.txt` and `.clangd` have the flags. It needs the submodules,
+`mipsel-none-elf-g++` on `PATH` (a link to `mipsel-linux-gnu-g++` with that name will do),
+and an editor that passes `--query-driver=**/mipsel-*-g*` to clangd, as `.vscode/` does. Three files
+include a header that `make` generates, from the test and game images, and `host/jit.cpp` needs the headers of a 32-bit C library.
+
 ## The Spectrum
 
 ```
