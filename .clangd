@@ -1,0 +1,23 @@
+# compile_flags.txt has the flags for the PlayStation. clangd asks this compiler for its headers
+# only when started with --query-driver, see .vscode/settings.json.
+If:
+  PathExclude: host/.*
+CompileFlags:
+  Compiler: mipsel-none-elf-g++
+---
+# These run on the PC.
+If:
+  PathMatch: host/.*
+CompileFlags:
+  Remove: [-march=*, -mabi=*, -ffreestanding, -fno-builtin]
+---
+# The recompiler is built once for each machine, and needs 32-bit pointers on the PC.
+If:
+  PathMatch: host/(jit\.cpp|mips\.hh)
+CompileFlags:
+  Add: [-m32, -nostdinc++, -DZ80JIT_HOST, '-DZ80JIT_BUS_HEADER="../bench/testbus.hh"', -DZ80JIT_BUS=TestBus]
+---
+If:
+  PathMatch: bench/.*
+CompileFlags:
+  Add: ['-DZ80JIT_BUS_HEADER="testbus.hh"', -DZ80JIT_BUS=TestBus]

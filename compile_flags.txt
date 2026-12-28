@@ -1,0 +1,10 @@
+-std=c++20
+-march=mips1
+-mabi=32
+-ffreestanding
+-fno-builtin
+-I.
+-Inugget
+-Inugget/third_party/EASTL/include
+-Inugget/third_party/EABase/include/Common
+-Iz80
