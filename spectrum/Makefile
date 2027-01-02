@@ -8,7 +8,7 @@ sound.cpp \
 zxjit.cpp \
 ../z80/z80.cpp \
 
-CPPFLAGS += -I. -I../nugget -I../z80
+CPPFLAGS += -I. -I.. -I../nugget -I../z80
 CXXFLAGS = -std=c++20
 CPPFLAGS += -O3 $(EXTRA)
 

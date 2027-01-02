@@ -25,10 +25,10 @@ SOFTWARE.
 */
 
 // The recompiler, on the Master System's bus.
-#define Z80JIT_BUS_HEADER "../sms/sms.hh"
+#define Z80JIT_BUS_HEADER "sms/sms.hh"
 #define Z80JIT_BUS sms::Bus
 #ifdef SMS_STATS
 #include "common/hardware/counters.h"
 #define Z80JIT_CLOCK COUNTERS[1].value
 #endif
-#include "../z80/z80jit.cpp"
+#include "z80/z80jit.cpp"

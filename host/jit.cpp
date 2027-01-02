@@ -31,7 +31,7 @@ SOFTWARE.
 #include <stdlib.h>
 #include <string.h>
 
-#include "../bench/testbus.hh"
+#include "bench/testbus.hh"
 #include "mips.hh"
 #include "z80jit.hh"
 

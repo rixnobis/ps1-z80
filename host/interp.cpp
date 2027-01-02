@@ -30,7 +30,7 @@ SOFTWARE.
 #include <stdlib.h>
 #include <string.h>
 
-#include "../bench/testbus.hh"
+#include "bench/testbus.hh"
 
 static uint8_t s_mem[65540];
 static z80::State s_st;
