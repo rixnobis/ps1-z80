@@ -37,8 +37,8 @@ SOFTWARE.
 #include <map>
 #include <vector>
 
-#include "../sms/psg.hh"
-#include "../sms/sms.hh"
+#include "sms/psg.hh"
+#include "sms/sms.hh"
 
 static unsigned s_psgWrites;
 void psg::write(uint8_t) { s_psgWrites++; }

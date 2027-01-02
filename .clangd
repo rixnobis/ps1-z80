@@ -15,7 +15,7 @@ CompileFlags:
 If:
   PathMatch: host/(jit\.cpp|mips\.hh)
 CompileFlags:
-  Add: [-m32, -nostdinc++, -DZ80JIT_HOST, '-DZ80JIT_BUS_HEADER="../bench/testbus.hh"', -DZ80JIT_BUS=TestBus]
+  Add: [-m32, -nostdinc++, -DZ80JIT_HOST, '-DZ80JIT_BUS_HEADER="bench/testbus.hh"', -DZ80JIT_BUS=TestBus]
 ---
 If:
   PathMatch: bench/.*

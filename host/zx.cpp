@@ -38,7 +38,7 @@ SOFTWARE.
 #include <map>
 #include <vector>
 
-#include "../spectrum/spectrum.hh"
+#include "spectrum/spectrum.hh"
 
 static std::map<uint32_t, uint32_t> s_romReads, s_romFetches;
 static uint32_t s_pc;

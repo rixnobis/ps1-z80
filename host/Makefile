@@ -1,7 +1,7 @@
 # Host-side checks. "make check" runs them all.
 OUT = out
-CXXFLAGS = -std=c++20 -Wall -O2 -fno-exceptions -fno-rtti -I../z80 -I../nugget
-JITBUS = -DZ80JIT_HOST -DZ80JIT_BUS_HEADER='"../bench/testbus.hh"' -DZ80JIT_BUS=TestBus
+CXXFLAGS = -std=c++20 -Wall -O2 -fno-exceptions -fno-rtti -I.. -I../z80 -I../nugget
+JITBUS = -DZ80JIT_HOST -DZ80JIT_BUS_HEADER='"bench/testbus.hh"' -DZ80JIT_BUS=TestBus
 Z80 = ../z80/z80.hh ../z80/z80.cpp ../bench/testbus.hh
 # The recompiler needs 32-bit pointers, and no 32-bit libstdc++.
 CC32 = gcc -m32 -no-pie -nostdinc++ -x c++
